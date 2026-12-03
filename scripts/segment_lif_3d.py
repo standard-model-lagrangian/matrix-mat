@@ -1,10 +1,18 @@
 """Cellpose-SAM (pinned cpsam_v2) 3D segmentation of Leica .lif z-stacks: nuclei and whole cells.
 
 Each stack is z-binned to ~--zbin-um (mean of adjacent planes; the 0.2 um acquisition step oversamples
-the ~1.5-2 um axial resolution of a 20x/0.75 dry objective), segmented plane by plane with Cellpose-SAM,
-and the planes are stitched into 3D objects by IoU (cellpose stitch_threshold). The matrix-mat IF
-engine is 2D-only, so this script reuses its model loader (checksum-verified weights, determinism)
-and adds the z handling.
+the ~1.5-2 um axial resolution of a 20x/0.75 dry objective) and segmented in 3D with Cellpose-SAM
+(`--mode 3d`, the default: do_3D flows from the XY, XZ and YZ views). `--mode stitch` (2D per plane + IoU
+stitching) is kept for comparison only; it fragments nuclei in z on this data. The matrix-mat IF engine is
+2D-only, so this script reuses its model loader (checksum-verified weights, determinism) and adds the z handling.
+
+Axial scale caveat: z distances use the nominal stage step. A dry objective focusing into an aqueous gel
+compresses/stretches the apparent axial scale (refractive-index mismatch, depth-dependent spherical
+aberration), and nothing here corrects for it. z extents, volumes and Z/XY ratios are therefore not
+axially calibrated; compare them across gels only with a per-gel axial reference (e.g. beads).
+
+`--remeasure-from DIR` recomputes features/summary from existing masks (DIR/<stack>_{nuclei,cells}.tif)
+without running the network, so measurement fixes can be applied to a finished run on a CPU.
 
 Channels (from the LIF metadata of 26_11_16 SAT 3D D6):
   ch0  405 nm -> HyD 2, 410-556 nm  : nuclear stain (DAPI/Hoechst-type)
@@ -14,7 +22,7 @@ Outputs in --out:
   masks/<stack>_nuclei.tif, masks/<stack>_cells.tif   uint16 label volumes (Z,Y,X) on the binned grid
   features/<stack>_nuclei.csv, features/<stack>_cells.csv   per-object 3D measurements + QC flags
   overlays/<stack>.png                                  MIPs with mask outlines + orthogonal views
-  summary_by_stack.csv, run_metadata.json
+  summary_by_stack.csv, run_metadata/<stack>.json
 """
 
 from __future__ import annotations
@@ -126,8 +134,13 @@ def segment(model, vol, *, diameter, stitch, batch_size, min_size, mode, anisotr
     return np.asarray(masks).astype(np.uint16)
 
 
-def measure(labels, img, spacing, kind, other=None, other_valid_ids=None):
-    """Per-object 3D features. img: binned (Z,C,Y,X) float; spacing (dz, dy, dx) um."""
+def measure(labels, img, spacing, kind, other=None, other_valid_ids=None, z_reversed=False):
+    """Per-object 3D features. img: binned (Z,C,Y,X) float; spacing (dz, dy, dx) um.
+
+    z_reversed: the stack was acquired top-down (negative LIF z Length), so plane 0 is the highest focal
+    position. Array order is left as acquired; `z_from_bottom_um` and the touches_z_lo/hi flags are oriented
+    physically (lo = lowest focal plane, the coverslip side on an inverted stand).
+    """
     import pandas as pd
     from skimage.measure import regionprops
 
@@ -161,6 +174,9 @@ def measure(labels, img, spacing, kind, other=None, other_valid_ids=None):
         max_area_um2 = float(per_z.max()) * dy * dx
         eqd_xy = 2 * np.sqrt(max_area_um2 / np.pi)
         z_ext = (z1 - z0) * dz
+        # bbox faces in array order; map to physical bottom/top for top-down stacks
+        t_first, t_last = z0 == 0, z1 == Z
+        z_um_arr = rp.centroid[0]
         row = dict(
             label=rp.label,
             volume_um3=vol,
@@ -170,11 +186,18 @@ def measure(labels, img, spacing, kind, other=None, other_valid_ids=None):
             z_extent_um=z_ext,
             z_to_xy_ratio=z_ext / eqd_xy if eqd_xy > 0 else np.nan,
             n_planes=z1 - z0,
-            z_um=rp.centroid[0],
+            z_um=z_um_arr,
+            z_from_bottom_um=((Z - 1) * dz - z_um_arr) if z_reversed else z_um_arr,
             y_um=rp.centroid[1],
             x_um=rp.centroid[2],
             touches_xy_border=bool(y0 == 0 or x0 == 0 or y1 == Y or x1 == X),
-            touches_z_end=bool(z0 == 0 or z1 == Z),
+            touches_z_end=bool(t_first or t_last),
+            touches_x_lo=bool(x0 == 0),
+            touches_x_hi=bool(x1 == X),
+            touches_y_lo=bool(y0 == 0),
+            touches_y_hi=bool(y1 == Y),
+            touches_z_lo=bool(t_last if z_reversed else t_first),
+            touches_z_hi=bool(t_first if z_reversed else t_last),
             mean_nuc=float(img[sl[0], NUC, sl[1], sl[2]][m].mean()),
             mean_act=float(img[sl[0], ACT, sl[1], sl[2]][m].mean()),
         )
@@ -230,6 +253,59 @@ def measure(labels, img, spacing, kind, other=None, other_valid_ids=None):
     df["qc_flags"] = flags
     df["qc"] = np.where(df.qc_flags == "", "PASS", "REVIEW")
     return df
+
+
+WHOLE_EXCLUDE = "too_small|single_plane|low_signal"
+
+
+def whole_mask(df):
+    """Whole objects: not a fragment (<250 um^3), not single-plane, not dim. Border-touching objects stay in."""
+    return ~df.qc_flags.fillna("").str.contains(WHOLE_EXCLUDE)
+
+
+def counting_frame_mask(df):
+    """Unbiased counting brick (Gundersen): keep objects that do not touch the three 'forbidden' faces
+    (x_hi, y_hi, z_hi; z_hi = highest focal plane). Counting every object that touches any face over-counts by
+    about (1 + d/T) along each axis (d object size, T frame size), which inflates thin stacks most.
+    Returns None for older feature tables without the per-face columns."""
+    cols = ["touches_x_hi", "touches_y_hi", "touches_z_hi"]
+    if not all(c in df.columns for c in cols):
+        return None
+    return ~df[cols].fillna(False).astype(bool).any(axis=1)
+
+
+def binned_extent_um(s: dict, zbin_um: float):
+    """(z, y, x) extent in um of the binned grid that was segmented (planes dropped by binning excluded)."""
+    k = max(1, int(round(zbin_um / s["dz_um"])))
+    return (s["nz"] // k) * k * s["dz_um"], s["ny"] * s["dy_um"], s["nx"] * s["dx_um"]
+
+
+def saturated_fraction_per_label(labels: np.ndarray, raw_ch: np.ndarray, k: int, ceiling: int = 255) -> np.ndarray:
+    """Per label id: fraction of its RAW (pre-binning) voxels at the 8-bit ceiling. Labels live on the z-binned grid,
+    where each binned plane is the mean of k raw planes, so binned intensities hide clipping; count it on the raw data.
+    Index the result with the label id (index 0 is background)."""
+    nzb = labels.shape[0]
+    lab = np.repeat(labels, k, axis=0).ravel()
+    sat = (raw_ch[: nzb * k] >= ceiling).ravel()
+    n = np.bincount(lab, minlength=int(labels.max()) + 1)
+    hits = np.bincount(lab, weights=sat, minlength=int(labels.max()) + 1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return hits / n
+
+
+def acquisition_fields(s: dict) -> dict:
+    """Per-stack acquisition settings that differ between fields and must travel with the results."""
+    gains = s.get("detector_gain_master") or {}
+    hyd = [v for k, v in gains.items() if k.startswith("HyD")]
+    lp = s.get("laser_pct_by_line") or {}
+    return dict(
+        laser_405_pct=lp.get("405"),
+        laser_561_pct=lp.get("561"),
+        hyd_gain_master=hyd[0] if hyd else None,
+        stage_x_mm=s.get("stage_x_mm"),
+        stage_y_mm=s.get("stage_y_mm"),
+        z_reversed=bool(s.get("z_reversed", False)),
+    )
 
 
 def overlay(name, img, nuc, cel, out_png, spacing):
@@ -321,6 +397,9 @@ def main():
                     help="channels fed to cellpose for whole cells")
     ap.add_argument("--reuse-nuclei-from", default=None,
                     help="directory of existing <stack>_nuclei.tif masks to reuse instead of running nuclear inference")
+    ap.add_argument("--remeasure-from", default=None,
+                    help="directory of existing <stack>_nuclei.tif/<stack>_cells.tif: recompute features and the "
+                         "summary from these masks without running cellpose (CPU only)")
     ap.add_argument("--model-path", default="models/cpsam_v2")
     args = ap.parse_args()
 
@@ -339,8 +418,9 @@ def main():
         stacks = stacks[args.index : args.index + 1]
     if args.summary_only:
         stacks = []
-    need_model = bool(stacks) and (("cells" in args.targets) or ("nuclei" in args.targets and not args.reuse_nuclei_from))
-    eng = CPSAMEngine(model_path=args.model_path, use_gpu=True)
+    need_model = bool(stacks) and not args.remeasure_from and (
+        ("cells" in args.targets) or ("nuclei" in args.targets and not args.reuse_nuclei_from))
+    eng = CPSAMEngine(model_path=args.model_path, use_gpu=True) if need_model else None
     model = eng.load_model() if need_model else None
 
     meta = dict(
@@ -348,7 +428,7 @@ def main():
         lif_bytes=Path(args.lif).stat().st_size,
         params=vars(args),
         weights_sha256=eng.weights_sha256 if need_model else None,
-        device=eng.device_str,
+        device=eng.device_str if eng is not None else "cpu (no inference)",
         python=platform.python_version(),
         git_commit=os.environ.get("MATRIX_MAT_GIT_COMMIT")
         or subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
@@ -383,7 +463,19 @@ def main():
                            cellprob=cell_cp, flow3d_smooth=cell_sm)
         nuc = cel = None
         norm_info_nuc = None
-        if "nuclei" in args.targets:
+        source_meta = None
+        if args.remeasure_from:
+            src = Path(args.remeasure_from)
+            if "nuclei" in args.targets:
+                nuc = tifffile.imread(src / f"{name}_nuclei.tif").astype(np.uint16)
+                assert nuc.shape == img[:, NUC].shape, f"{name} nuclei: {nuc.shape} != {img[:, NUC].shape}"
+                norm_info_nuc = {"remeasured_from": str(src)}
+            if "cells" in args.targets:
+                cel = tifffile.imread(src / f"{name}_cells.tif").astype(np.uint16)
+                assert cel.shape == img[:, NUC].shape, f"{name} cells: {cel.shape} != {img[:, NUC].shape}"
+            smeta = src.parent / "run_metadata" / f"{name}.json"
+            source_meta = json.load(open(smeta)) if smeta.exists() else None
+        elif "nuclei" in args.targets:
             if args.reuse_nuclei_from:
                 nuc_path = Path(args.reuse_nuclei_from) / f"{name}_nuclei.tif"
                 nuc = tifffile.imread(nuc_path).astype(np.uint16)
@@ -392,7 +484,7 @@ def main():
             else:
                 vol_nuc, norm_arg_nuc, norm_info_nuc = prepare_ch0(img, args.norm)
                 nuc = segment(model, vol_nuc, normalize_override=norm_arg_nuc, **common)
-        if "cells" in args.targets:
+        if "cells" in args.targets and not args.remeasure_from:
             if args.cell_channels == "act_only":
                 cel = segment(model, img[:, ACT], channel_axis=None, norm=cell_norm, **cell_common)
             else:
@@ -409,12 +501,14 @@ def main():
                 metadata={"axes": "ZYX", "spacing": dz_eff, "unit": "um"},
                 compression="zlib",
             )
-            df_nuc = measure(nuc, img, spacing, "nuclei", other=cel)
+            df_nuc = measure(nuc, img, spacing, "nuclei", other=cel, z_reversed=bool(s.get("z_reversed", False)))
             df_nuc.insert(0, "stack", name)
+            if len(df_nuc):
+                # clipped nuclear signal (E-1..3 were imaged with 2x the 405 nm power): flag, do not filter
+                df_nuc["frac_saturated_raw"] = saturated_fraction_per_label(nuc, raw[:, NUC], k)[df_nuc.label.values]
             df_nuc.to_csv(out / "features" / f"{name}_nuclei.csv", index=False)
             if not df_nuc.empty:
-                whole_mask = ~df_nuc.qc_flags.fillna("").str.contains("too_small|single_plane|low_signal")
-                whole_nuc_ids = set(df_nuc.loc[whole_mask, "label"].astype(int))
+                whole_nuc_ids = set(df_nuc.loc[whole_mask(df_nuc), "label"].astype(int))
             else:
                 whole_nuc_ids = set()
         if cel is not None:
@@ -426,13 +520,14 @@ def main():
                 metadata={"axes": "ZYX", "spacing": dz_eff, "unit": "um"},
                 compression="zlib",
             )
-            df_cel = measure(cel, img, spacing, "cells", other=nuc, other_valid_ids=whole_nuc_ids)
+            df_cel = measure(cel, img, spacing, "cells", other=nuc, other_valid_ids=whole_nuc_ids,
+                             z_reversed=bool(s.get("z_reversed", False)))
             df_cel.insert(0, "stack", name)
             df_cel.to_csv(out / "features" / f"{name}_cells.csv", index=False)
 
         overlay(name, img, nuc, cel, out / "overlays" / f"{name}.png", spacing)
         lowhigh_cells = None
-        if "cells" in args.targets:
+        if "cells" in args.targets and not args.remeasure_from:
             if args.cell_channels == "act_only":
                 lowhigh_cells = norm_bounds(img[:, ACT], cell_norm)[1]
             else:
@@ -450,6 +545,13 @@ def main():
             cell_channels=args.cell_channels,
             reuse_nuclei_from=args.reuse_nuclei_from,
             lowhigh_cells=lowhigh_cells,
+            remeasured_from=args.remeasure_from,
+            source_run_metadata=source_meta,
+            z_origin_um=s.get("z_origin_um"),
+            laser_pct_by_line=s.get("laser_pct_by_line"),
+            detector_gain_master=s.get("detector_gain_master"),
+            inverted_stand=s.get("inverted_stand"),
+            **acquisition_fields(s),
         )
         print(f"[done] {name}: Z {s['nz']}->{img.shape[0]} (bin {k}, dz {dz_eff:.2f} um) "
               f"nuclei={0 if nuc is None else int(nuc.max())} cells={0 if cel is None else int(cel.max())} "
@@ -476,8 +578,15 @@ def main():
         depth = s["dz_um"] * (s["nz"] - 1)
         imaged_mm3 = (s["dx_um"] * s["nx"] / 1e3) * (s["dy_um"] * s["ny"] / 1e3) * depth / 1e3
         npass = n[n.qc == "PASS"] if len(n) else n
-        # whole nuclei for density: drop fragments and dim objects, keep border/z-end ones (they are in the volume)
-        nwhole = n[~n.qc_flags.fillna("").str.contains("too_small|single_plane|low_signal")] if len(n) else n
+        # whole nuclei: drop fragments and dim objects, keep border/z-end ones
+        nwhole = n[whole_mask(n)] if len(n) else n
+        # density: whole nuclei inside an unbiased counting brick over the binned grid that was segmented
+        cf = counting_frame_mask(nwhole) if len(nwhole) else None
+        ez, ey, ex = binned_extent_um(s, args.zbin_um)
+        frame_mm3 = ez * ey * ex / 1e9
+        # selection by the z-end cut among whole, xy-interior, nucleated cells (tall cells are lost first)
+        celig = c[whole_mask(c) & ~c.qc_flags.fillna("").str.contains("xy_border|too_large")
+                  & (c.n_nuclei >= 1)] if len(c) and "n_nuclei" in c else c
         cpass = c[c.qc == "PASS"] if len(c) else c
         # cell shape/size stats only from cells that contain a nucleus; nucleus-free PASS objects are actin fragments
         cnuc = cpass[cpass.n_nuclei >= 1] if len(cpass) and "n_nuclei" in cpass else cpass
@@ -487,6 +596,7 @@ def main():
             n_nuclei_low_signal=int(n.qc_flags.fillna("").str.contains("low_signal").sum()) if len(n) else 0,
             n_nuclei_large=int(n.qc_flags.fillna("").str.contains("too_large_possible_merge").sum()) if len(n) else 0,
             nuclei_per_mm3_imaged=len(nwhole) / imaged_mm3 if imaged_mm3 else np.nan,
+            nuclei_per_mm3_counting_frame=(int(cf.sum()) / frame_mm3) if cf is not None and frame_mm3 else np.nan,
             nuc_vol_median_um3=npass.volume_um3.median() if len(npass) else np.nan,
             nuc_eqdiam_median_um=npass.eq_diam_um.median() if len(npass) else np.nan,
             nuc_z_to_xy_median=npass.z_to_xy_ratio.median() if len(npass) else np.nan,
@@ -497,6 +607,11 @@ def main():
             frac_cells_multinuc=(cnuc.n_nuclei > 1).mean() if len(cnuc) and "n_nuclei" in cnuc else np.nan,
             frac_cells_no_nuc=(cpass.n_nuclei == 0).mean() if len(cpass) and "n_nuclei" in cpass else np.nan,
             frac_nuclei_in_cell=(nwhole.cell_label > 0).mean() if len(nwhole) and "cell_label" in nwhole else np.nan,
+            nuc_frac_voxels_saturated_raw=(float(np.average(nwhole.frac_saturated_raw, weights=nwhole.volume_um3))
+                                           if len(nwhole) and "frac_saturated_raw" in nwhole else np.nan),
+            frac_nucleated_cells_z_end_cut=(celig.qc_flags.fillna("").str.contains("z_end_cut").mean()
+                                            if len(celig) else np.nan),
+            **acquisition_fields(s),
         ))
     pd.DataFrame(rows).to_csv(out / "summary_by_stack.csv", index=False)
     print("summary ->", out / "summary_by_stack.csv")
