@@ -6,11 +6,14 @@
 #SBATCH --mem=64G
 #SBATCH --time=00:45:00
 #SBATCH --output=logs/%x_%A_%a.out
-# Fast crop-context (exact full-stack p1-99.95 lowhigh bounds) evaluation of finetune_v1 checkpoints:
+# Full-context (exact full-stack p1-99.95 lowhigh bounds) evaluation of finetune_v1 checkpoints plus the frozen
+# cpsam_v2 through the same path (the Dec 2026 run used --eval-context crop and no frozen baseline):
 #   0: foldA_lr1e5
 #   1: foldA_lr3e5
 #   2: foldB_lr1e5
 #   3: split82_lr1e5
+# Optional: GT_TAG=neutral trains/evaluates on the neutral re-annotation (crops/<id>/gt_nuclei_neutral.tif;
+# sync it to $BASE/tuning/crops first). Unset = the original, anchored GT.
 set -euo pipefail
 
 EXPS=(foldA_lr1e5 foldA_lr3e5 foldB_lr1e5 split82_lr1e5)
@@ -42,13 +45,16 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || ec
 
 python -B cpsam_finetune.py "$LIF" \
   --tuning "$BASE/tuning" \
+  --model-path "$BASE/models/cpsam_v2" \
   --out "$BASE/out/finetune_v1/$EXP" \
   --exp "$EXP" \
   --diameter 11 \
   --norm p1-99.95 \
   --epochs 100 \
   --eval-only \
-  --eval-context crop \
+  --eval-context full \
+  ${GT_TAG:+--gt-tag "$GT_TAG"} \
+  --include-frozen \
   --eval-batch-size 32
 
 echo "done ${EXP} $(date)"

@@ -1,13 +1,34 @@
-"""Advanced 3D cell morphology analysis: tail fractions, 2-component GMM, FOV-density mixed-effects models, and Wasserstein / quantile-shift distributions."""
+"""Advanced 3D cell morphology analysis: tail fractions, Gaussian-mixture shape summary, density/contact-adjusted
+models, and Wasserstein / quantile-shift distributions.
+
+Replication. Stacks are fields within gels. SAT 3D D6 has 2 gels per condition but which field came from which gel
+is not recorded, so by default (no --gel-map) the condition models run on fields (unit = stack) and every
+condition-contrast p-value/CI is labelled "field-level": fields of one gel are not independent, so these p-values
+overstate precision. Gel-level bounds replace them: the gel-mean OLS (df = n_gels - n_conditions) is refitted under
+every possible field-to-gel assignment (--gels-per-condition; 1215 for SAT 3D D6) and the range of each contrast is
+reported (gel_assignment_bounds.csv, report section 5b). With --gel-map and >= 2 gels in every condition the primary
+model is the gel-mean OLS itself. MixedLM, GEE and the cell-level analyses are secondary/sensitivity analyses.
+Permutation tests permute stack (unit) labels.
+
+Contact (n_touching_masks) and actin SNR are post-treatment, partly outcome-linked variables; models adjusting for
+them are sensitivity analyses, not confound removal. Absolute Z/XY is not axially calibrated (dry 20x/0.75, nominal dz,
+no refractive-index correction); z_to_xy_rel_nucleus (cell Z/XY / own-nucleus Z/XY) separates a cell-specific axial
+change from a z-stretch shared with the nucleus.
+"""
 
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
+import math
+import sys
 import warnings
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -16,15 +37,35 @@ import statsmodels.api as sm
 import statsmodels.formula.api as smf
 import tifffile
 from matplotlib.lines import Line2D
-from matplotlib.patches import Ellipse, Patch
+from matplotlib.patches import Patch
 from scipy.spatial import cKDTree
-from scipy.stats import kruskal, mannwhitneyu, norm, pearsonr, t as t_dist, wasserstein_distance
+from scipy.stats import kruskal, mannwhitneyu, norm, pearsonr, spearmanr, t as t_dist, wasserstein_distance
 from sklearn.decomposition import PCA
 from sklearn.mixture import GaussianMixture
 from sklearn.preprocessing import StandardScaler
 from statsmodels.genmod.bayes_mixed_glm import BinomialBayesMixedGLM
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from plot_morphology_reference import (  # noqa: E402
+    Z_CALIBRATION_NOTE,
+    attach_nucleus_pairs,
+    ensure_shape_ceilings,
+    gels_per_condition,
+    inference_scope,
+    load_gel_map,
+    read_spacing_by_stack,
+    scope_is_descriptive,
+    short_scope,
+    stack_condition,
+)
+
 CONDS = ["E", "ER", "VL", "VM", "VH"]
+REF = "E"
+# outcomes refitted at gel level under every field-to-gel assignment (nuclear Z/XY is added from the nuclei table)
+BOUND_OUTCOMES = ["z_to_xy_ratio", "z_to_xy_rel_nucleus", "p_protrusive", "shape_pc1", "solidity_3d", "solidity_rel",
+                  "circularity_2d", "aspect_ratio_xy", "sphericity_rel", "eq_diam_um"]
+COND_TERM = f"C(condition, Treatment('{REF}'))"
+FORBIDDEN_WORDS = ("proving", "proves", "intrinsic", "confirms", "audited")
 COND_LABELS = {
     "E": "E (Elastic)",
     "ER": "ER (Elastic-RGD)",
@@ -42,6 +83,361 @@ PALETTE = {
 REPLICATE_MARKERS = ["o", "s", "^", "D", "v"]
 RNG_SEED = 42
 N_BOOT = 2000
+MAX_EXACT_PERMS = 20000
+N_RANDOM_PERMS = 20000
+SHELL_EDGES_UM = (30.0, 75.0, 150.0)
+
+
+# ---------------------------------------------------------------------------
+# Pure, unit-testable helpers
+# ---------------------------------------------------------------------------
+
+def holm_adjust(pvals: Sequence[float]) -> np.ndarray:
+    """Holm step-down adjusted p-values (family = the finite entries of `pvals`; NaN stays NaN)."""
+    p = np.asarray(pvals, dtype=float)
+    out = np.full(p.shape, np.nan)
+    ok = np.isfinite(p)
+    m = int(ok.sum())
+    if m == 0:
+        return out
+    idx = np.flatnonzero(ok)
+    order = idx[np.argsort(p[idx], kind="mergesort")]
+    adj = np.minimum(1.0, (m - np.arange(m)) * p[order])
+    out[order] = np.maximum.accumulate(adj)
+    return out
+
+
+def _disk_primitive(t: float, r: float) -> float:
+    """Integral of sqrt(r^2 - u^2) du from -r to t (t clipped to [-r, r])."""
+    t = min(max(t, -r), r)
+    return 0.5 * (t * math.sqrt(max(r * r - t * t, 0.0)) + r * r * math.asin(t / r)) + 0.25 * math.pi * r * r
+
+
+def circle_rect_area(cx: float, cy: float, r: float, x0: float, x1: float, y0: float, y1: float) -> float:
+    """Exact area of the disk (centre cx, cy; radius r) intersected with the rectangle [x0, x1] x [y0, y1]."""
+    if r <= 0 or x1 <= x0 or y1 <= y0:
+        return 0.0
+    a0, a1, b0, b1 = x0 - cx, x1 - cx, y0 - cy, y1 - cy
+    if a0 <= -r and a1 >= r and b0 <= -r and b1 >= r:
+        return math.pi * r * r
+    lo, hi = max(a0, -r), min(a1, r)
+    if hi <= lo or b1 <= -r or b0 >= r:
+        return 0.0
+    bps = {lo, hi}
+    for b in (b0, b1):
+        if abs(b) < r:
+            t = math.sqrt(r * r - b * b)
+            bps.update(tt for tt in (-t, t) if lo < tt < hi)
+    pts = sorted(bps)
+    area = 0.0
+    for s, e in zip(pts[:-1], pts[1:], strict=True):
+        if e <= s:
+            continue
+        mid = 0.5 * (s + e)
+        h = math.sqrt(max(r * r - mid * mid, 0.0))
+        up_const, lo_const = b1 < h, b0 > -h  # upper = min(b1, h), lower = max(b0, -h); constant between breakpoints
+        if (b1 if up_const else h) - (b0 if lo_const else -h) <= 0:
+            continue
+        s_int = _disk_primitive(e, r) - _disk_primitive(s, r)
+        area += (b1 * (e - s) if up_const else s_int) - (b0 * (e - s) if lo_const else -s_int)
+    return area
+
+
+def sphere_box_volume(
+    center: Sequence[float],
+    radius: float,
+    box: Sequence[float],
+    n_slices: int = 400,
+) -> float:
+    """Volume of the ball (centre, radius) inside the box [0, Lx] x [0, Ly] x [0, Lz] (same units as the input).
+
+    Exact (spherical-segment formula) when the ball is not clipped in x/y; otherwise exact circle-rectangle slice
+    areas integrated over z with the midpoint rule in theta (z = R sin theta), which is smooth at the poles."""
+    cx, cy, cz = (float(v) for v in center)
+    lx, ly, lz = (float(v) for v in box)
+    rad = float(radius)
+    z_lo, z_hi = max(-rad, -cz), min(rad, lz - cz)
+    if rad <= 0 or z_hi <= z_lo:
+        return 0.0
+    if cx - rad >= 0 and cx + rad <= lx and cy - rad >= 0 and cy + rad <= ly:
+        def seg(z: float) -> float:
+            return math.pi * (rad * rad * z - z ** 3 / 3.0)
+
+        return seg(z_hi) - seg(z_lo)
+    th_lo, th_hi = math.asin(z_lo / rad), math.asin(z_hi / rad)
+    edges = np.linspace(th_lo, th_hi, int(n_slices) + 1)
+    d_th = edges[1] - edges[0]
+    total = 0.0
+    for th in 0.5 * (edges[:-1] + edges[1:]):
+        rho = rad * math.cos(th)
+        total += circle_rect_area(cx, cy, rho, 0.0, lx, 0.0, ly) * rad * math.cos(th)
+    return total * d_th
+
+
+def sphere_box_volume_fraction(center: Sequence[float], radius: float, box: Sequence[float], n_slices: int = 400) -> float:
+    """Fraction of the ball's volume that lies inside the box."""
+    v = (4.0 / 3.0) * math.pi * float(radius) ** 3
+    return sphere_box_volume(center, radius, box, n_slices) / v if v > 0 else np.nan
+
+
+def containment_weight(extent: np.ndarray | float, length: np.ndarray | float, floor: float = 0.05) -> np.ndarray:
+    """Miles-Lantuejoul (minus-sampling) weight 1 / max((L - extent) / L, floor) for objects that must lie wholly
+    inside a window of length L to be measured (larger objects are less likely to be fully contained)."""
+    ext = np.asarray(extent, dtype=float)
+    ln = np.asarray(length, dtype=float)
+    frac = np.where(ln > 0, (ln - ext) / ln, np.nan)
+    return 1.0 / np.maximum(frac, floor)
+
+
+def stack_permutation_test(
+    groups_a: Sequence[np.ndarray],
+    groups_b: Sequence[np.ndarray],
+    stat_fn: Callable[[np.ndarray, np.ndarray], float] = wasserstein_distance,
+    *,
+    symmetric: bool = True,
+    max_exact: int = MAX_EXACT_PERMS,
+    n_random: int = N_RANDOM_PERMS,
+    rng: np.random.Generator | None = None,
+) -> dict:
+    """Permutation test that reassigns whole stacks (units) between two groups; cells stay with their stack.
+
+    The statistic is computed on the pooled cells of each group; large values count as extreme. Exact enumeration
+    of all C(n_a + n_b, n_a) splits when that is <= `max_exact` (p = #{stat >= observed} / C, observed included);
+    otherwise `n_random` random splits with p = (#{>=} + 1) / (n_random + 1). `p_min` is the smallest attainable p
+    (for a symmetric statistic with n_a == n_b each split and its mirror give the same value, so p_min = 2 / C)."""
+    stacks = [np.asarray(g, dtype=float) for g in list(groups_a) + list(groups_b)]
+    stacks = [s[np.isfinite(s)] for s in stacks]
+    na, n = len(groups_a), len(stacks)
+    if na == 0 or n - na == 0:
+        return dict(stat=np.nan, p=np.nan, p_min=np.nan, n_perm=0, exact=False, n_a=na, n_b=n - na)
+    obs = float(stat_fn(np.concatenate(stacks[:na]), np.concatenate(stacks[na:])))
+    tol = 1e-12 * max(1.0, abs(obs))
+
+    def stat_for(sel: np.ndarray) -> float:
+        return float(stat_fn(np.concatenate([stacks[i] for i in range(n) if sel[i]]),
+                             np.concatenate([stacks[i] for i in range(n) if not sel[i]])))
+
+    n_comb = math.comb(n, na)
+    if n_comb <= max_exact:
+        ge = 0
+        for idx in itertools.combinations(range(n), na):
+            sel = np.zeros(n, dtype=bool)
+            sel[list(idx)] = True
+            ge += stat_for(sel) >= obs - tol
+        p_min = (2.0 if (symmetric and 2 * na == n) else 1.0) / n_comb
+        return dict(stat=obs, p=ge / n_comb, p_min=p_min, n_perm=n_comb, exact=True, n_a=na, n_b=n - na)
+    rng = rng if rng is not None else np.random.default_rng(RNG_SEED)
+    ge = 0
+    for _ in range(int(n_random)):
+        sel = np.zeros(n, dtype=bool)
+        sel[rng.permutation(n)[:na]] = True
+        ge += stat_for(sel) >= obs - tol
+    return dict(stat=obs, p=(ge + 1) / (n_random + 1), p_min=1.0 / (n_random + 1), n_perm=int(n_random), exact=False,
+                n_a=na, n_b=n - na)
+
+
+def fit_unit_mean_ols(
+    df: pd.DataFrame,
+    outcome: str,
+    unit_col: str = "stack",
+    *,
+    ref: str = REF,
+    conds: Sequence[str] = CONDS,
+    weight_col: str | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    """OLS on one row per unit (stack or gel): unit mean of `outcome` ~ condition (treatment coding vs `ref`).
+
+    Residual df = n_units - n_conditions. Returns per-contrast rows (coef, se, t, p, t-based 95% CI, Holm-adjusted p
+    across the condition contrasts) and an info dict (omnibus F p-value, Kruskal-Wallis p on unit means, n units)."""
+    d = df[[unit_col, "condition", outcome] + ([weight_col] if weight_col else [])].dropna(subset=[outcome]).copy()
+    d["condition"] = d["condition"].astype(str)
+    if weight_col:
+        d["_wy"] = d[outcome] * d[weight_col]
+        g = d.groupby(unit_col, observed=True).agg(condition=("condition", "first"), _wy=("_wy", "sum"),
+                                                     _w=(weight_col, "sum"), n_cells=(outcome, "size"))
+        g["y"] = g["_wy"] / g["_w"]
+    else:
+        g = d.groupby(unit_col, observed=True).agg(condition=("condition", "first"), y=(outcome, "mean"),
+                                                     n_cells=(outcome, "size"))
+    g = g.reset_index()
+    present = [c for c in conds if c in set(g["condition"])]
+    info = dict(outcome=outcome, unit=unit_col, n_units=int(len(g)), n_conditions=len(present), f_p=np.nan, kw_p=np.nan,
+                df_resid=np.nan)
+    rows = []
+    if ref not in present or len(present) < 2 or len(g) <= len(present):
+        return pd.DataFrame(rows), info
+    g["condition"] = pd.Categorical(g["condition"], categories=present)
+    res = smf.ols(f"y ~ C(condition, Treatment('{ref}'))", data=g).fit()
+    df_r = float(res.df_resid)
+    tcrit = float(t_dist.ppf(0.975, df_r))
+    info.update(f_p=float(res.f_pvalue), df_resid=df_r)
+    grp = [g.loc[g["condition"] == c, "y"].to_numpy() for c in present]
+    info["kw_p"] = _kruskal_p(grp)
+    for c in present:
+        if c == ref:
+            continue
+        term = f"C(condition, Treatment('{ref}'))[T.{c}]"
+        coef, se = float(res.params[term]), float(res.bse[term])
+        rows.append(dict(outcome=outcome, unit=unit_col, contrast=f"{c} vs {ref}", condition=c, coef=coef, se=se,
+                         t=float(res.tvalues[term]), df_resid=df_r, p=float(res.pvalues[term]),
+                         ci_lo=coef - tcrit * se, ci_hi=coef + tcrit * se,
+                         n_units_cond=int((g["condition"] == c).sum()), n_units_ref=int((g["condition"] == ref).sum()),
+                         ref_mean=float(g.loc[g["condition"] == ref, "y"].mean()),
+                         cond_mean=float(g.loc[g["condition"] == c, "y"].mean())))
+    out = pd.DataFrame(rows)
+    out["p_holm"] = holm_adjust(out["p"].to_numpy())
+    out["f_p"] = info["f_p"]
+    out["kw_p_unit_means"] = info["kw_p"]
+    return out, info
+
+
+def set_partitions(items: Sequence, k: int):
+    """Every partition of `items` into exactly k non-empty, unlabelled blocks (Stirling number S(n, k) of them)."""
+    items = list(items)
+    if k == 1:
+        if items:
+            yield [items]
+        return
+    if len(items) < k:
+        return
+    first, rest = items[0], items[1:]
+    for p in set_partitions(rest, k - 1):  # `first` alone in a block
+        yield [[first], *p]
+    for p in set_partitions(rest, k):  # `first` joins one of the k blocks
+        for i in range(len(p)):
+            yield [*p[:i], [first, *p[i]], *p[i + 1:]]
+
+
+def _assignment_key(blocks_by_cond: Mapping[str, Sequence[Sequence[str]]]) -> str:
+    """Canonical text of a field-to-gel assignment, e.g. 'E:E-1+E-2|E-3 VH:VH-1|VH-2+VH-3'."""
+    return " ".join(f"{c}:" + "|".join(sorted("+".join(sorted(b)) for b in blocks)) for c, blocks in blocks_by_cond.items())
+
+
+def _pooled_mean(total: float, n: float) -> float:
+    return float(total) / float(n) if n > 0 else np.nan
+
+
+def gel_assignment_bounds(
+    unit_values: pd.DataFrame,
+    gels_per_condition: int,
+    *,
+    candidate: Mapping[str, str] | None = None,
+    ref: str = REF,
+    conds: Sequence[str] = CONDS,
+    max_assignments: int = 200_000,
+    rng: np.random.Generator | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Gel-level condition OLS under every possible field-to-gel assignment when each condition had
+    `gels_per_condition` gels but which field came from which gel is unknown.
+
+    unit_values: one row per (stack, outcome) with columns stack, condition, outcome, sum, n (sum and count of the
+    cell values in that stack). Each assignment pools the stacks of a gel (gel mean = mean over its cells, as
+    fit_unit_mean_ols with unit = gel would) and fits gel mean ~ condition (residual df = n_gels - n_conditions),
+    reporting each contrast's coefficient, p and Holm p (across the contrasts of the outcome) and the omnibus F p.
+    More than `max_assignments` assignments are sampled at random. `candidate` (stack -> gel id) marks one
+    hypothesised assignment. Returns (per-assignment long table, summary per outcome x contrast)."""
+    from scipy.stats import f as f_dist
+
+    present = [c for c in conds if c in set(unit_values["condition"])]
+    stacks = {c: sorted(unit_values.loc[unit_values["condition"] == c, "stack"].unique()) for c in present}
+    k = int(gels_per_condition)
+    if ref not in present or k < 2 or any(len(s) < k for s in stacks.values()):
+        return pd.DataFrame(), pd.DataFrame()
+    parts = {c: list(set_partitions(stacks[c], k)) for c in present}
+    sizes = [len(parts[c]) for c in present]
+    n_all = int(np.prod(sizes, dtype=float))
+    if n_all <= max_assignments:
+        idx = np.array(list(itertools.product(*[range(s) for s in sizes])), dtype=int)
+        sampled = False
+    else:
+        rng = rng or np.random.default_rng(RNG_SEED)
+        idx = np.column_stack([rng.integers(0, s, max_assignments) for s in sizes])
+        sampled = True
+    cand_row = None
+    if candidate:
+        want = _assignment_key({c: [[s for s in stacks[c] if candidate.get(s) == g]
+                                    for g in sorted({candidate.get(s) for s in stacks[c]})] for c in present})
+        keys = [_assignment_key({c: parts[c][j] for c, j in zip(present, row, strict=True)}) for row in idx]
+        hits = [i for i, kk in enumerate(keys) if kk == want]
+        cand_row = hits[0] if hits else None
+    else:
+        keys = None
+
+    # fixed design: k gels per condition in condition order
+    gel_cond = [c for c in present for _ in range(k)]
+    X = np.zeros((len(gel_cond), len(present)))
+    X[:, 0] = 1.0
+    for i, c in enumerate(gel_cond):
+        if c != ref:
+            X[i, 1 + [cc for cc in present if cc != ref].index(c)] = 1.0
+    n_g, n_p = X.shape
+    dfr = n_g - n_p
+    XtXi = np.linalg.inv(X.T @ X)
+    H = XtXi @ X.T
+    contrasts = [c for c in present if c != ref]
+
+    long_rows, summ_rows = [], []
+    for o, d in unit_values.groupby("outcome", sort=False):
+        d = d.set_index("stack")
+        cols = []
+        for c_i, c in enumerate(present):
+            # gel means of every partition of this condition: (n_partitions, k)
+            gm = np.array([[_pooled_mean(d.loc[list(b), "sum"].sum(), d.loc[list(b), "n"].sum()) for b in part]
+                           for part in parts[c]])
+            cols.append(gm[idx[:, c_i]])
+        Y = np.concatenate(cols, axis=1)  # (A, n_gels), gels in condition order
+        B = Y @ H.T
+        resid = Y - B @ X.T
+        rss = (resid ** 2).sum(axis=1)
+        s2 = rss / dfr
+        se = np.sqrt(np.outer(s2, np.diag(XtXi)))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            tt = B / se
+            pv = 2 * t_dist.sf(np.abs(tt), dfr)
+            rss0 = ((Y - Y.mean(axis=1, keepdims=True)) ** 2).sum(axis=1)
+            fp = f_dist.sf(((rss0 - rss) / (n_p - 1)) / s2, n_p - 1, dfr)
+        holm = np.vstack([holm_adjust(row) for row in pv[:, 1:]])
+        for j, c in enumerate(contrasts):
+            coef, p, ph = B[:, 1 + j], pv[:, 1 + j], holm[:, j]
+            long_rows.append(pd.DataFrame(dict(assignment_id=np.arange(len(idx)), outcome=o, condition=c, coef=coef,
+                                               p=p, p_holm=ph, f_p=fp)))
+            summ = dict(outcome=o, condition=c, contrast=f"{c} vs {ref}", gels_per_condition=k, df_resid=dfr,
+                        n_assignments=len(idx), n_assignments_total=n_all, sampled=sampled,
+                        coef_min=float(np.nanmin(coef)), coef_median=float(np.nanmedian(coef)), coef_max=float(np.nanmax(coef)),
+                        p_min=float(np.nanmin(p)), p_median=float(np.nanmedian(p)), p_max=float(np.nanmax(p)),
+                        frac_p_lt_05=float(np.nanmean(p < 0.05)), p_holm_median=float(np.nanmedian(ph)),
+                        p_holm_max=float(np.nanmax(ph)), frac_holm_lt_05=float(np.nanmean(ph < 0.05)))
+            if cand_row is not None:
+                summ.update(candidate_coef=float(coef[cand_row]), candidate_p=float(p[cand_row]),
+                            candidate_p_holm=float(ph[cand_row]))
+            summ_rows.append(summ)
+    per = pd.concat(long_rows, ignore_index=True) if long_rows else pd.DataFrame()
+    if keys is None:
+        keys = [_assignment_key({c: parts[c][j] for c, j in zip(present, row, strict=True)}) for row in idx]
+    if not per.empty:
+        per["assignment"] = per["assignment_id"].map(dict(enumerate(keys)))
+        per["is_candidate"] = per["assignment_id"] == cand_row if cand_row is not None else False
+    return per, pd.DataFrame(summ_rows)
+
+
+def stack_sums(df: pd.DataFrame, outcomes: Sequence[str], outcome_names: Mapping[str, str] | None = None,
+               *, equal_fields: bool = False) -> pd.DataFrame:
+    """(stack, condition, outcome, sum, n) of each outcome's non-missing cell values, for gel_assignment_bounds.
+
+    equal_fields=True returns (field mean, 1) instead, so a gel mean is the mean of its field means (every field
+    weighted equally) rather than the mean over its pooled cells."""
+    rows = []
+    for o in outcomes:
+        if o not in df.columns:
+            continue
+        d = df[["stack", "condition", o]].dropna(subset=[o])
+        g = d.groupby("stack", observed=True).agg(condition=("condition", "first"), sum=(o, "sum"), n=(o, "size")).reset_index()
+        g["condition"] = g["condition"].astype(str)
+        g["outcome"] = (outcome_names or {}).get(o, o)
+        if equal_fields:
+            g["sum"], g["n"] = g["sum"] / g["n"], 1
+        rows.append(g)
+    return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=["stack", "condition", "outcome", "sum", "n"])
 
 
 def _fmt_p(p: float) -> str:
@@ -173,57 +569,110 @@ def _compute_6conn_mask_adjacency(lbl: np.ndarray) -> dict[int, set[int]]:
     return adj
 
 
-def attach_spatial_covariates(run_dir: Path, cel: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Compute FOV density, edge-corrected 3D local density, distance shells, and 3D mask-contact covariates."""
-    df = cel.copy()
-    df["condition"] = pd.Categorical(df["condition"], categories=CONDS, ordered=True)
+WHOLE_EXCLUDE = "too_small|single_plane|low_signal"
+
+
+def _meta_value(meta: dict, key: str, acq_idx: int | None = None) -> float:
+    """Metadata scalar with fallback to the legacy `acquisition` list (laser % of sequence `acq_idx`)."""
+    if meta.get(key) is not None:
+        try:
+            return float(meta[key])
+        except (TypeError, ValueError):
+            return np.nan
+    if acq_idx is None:
+        return np.nan
+    acq = meta.get("acquisition") or (meta.get("source_run_metadata") or {}).get("acquisition") or []
+    if len(acq) > acq_idx and acq[acq_idx].get("laser_pct"):
+        return float(acq[acq_idx]["laser_pct"][0])
+    return np.nan
+
+
+def _flag_set(s) -> set[str]:
+    return {f for f in str(s if isinstance(s, str) else "").split(";") if f}
+
+
+def depth_column(df: pd.DataFrame) -> str:
+    """Height covariate: z_from_bottom_um (orientation-corrected) when available, else array-order z_um."""
+    if "z_from_bottom_um" in df.columns and df["z_from_bottom_um"].notna().all():
+        return "z_from_bottom_um"
+    return "z_um"
+
+
+def attach_spatial_covariates(
+    run_dir: Path,
+    cel: pd.DataFrame,
+    gel_map: dict[str, str],
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Edge-corrected local/shell densities, nucleated-neighbour mask contact, containment weights, and per-stack
+    acquisition/exclusion diagnostics."""
+    df = cel.copy().reset_index(drop=True)
+    df["condition"] = pd.Categorical(df["condition"].astype(str), categories=CONDS, ordered=True)
 
     meta_files = sorted((run_dir / "run_metadata").glob("*.json"))
     all_pts_by_stack: dict[str, np.ndarray] = {}
     dims_by_stack: dict[str, tuple[float, float, float]] = {}
+    half_vox_by_stack: dict[str, tuple[float, float, float]] = {}
     touches_cell = np.zeros(len(df), dtype=int)
-    n_touching_masks = np.zeros(len(df), dtype=int)
+    n_touching = np.zeros(len(df), dtype=int)
+    n_touching_any = np.zeros(len(df), dtype=int)
     stack_rows = []
+    zcut_rows = []
 
     for mf in meta_files:
         meta = json.loads(mf.read_text())
         st = meta["stack"]
-        cond = st.rsplit("-", 1)[0]
+        cond = stack_condition(st)
         feat_path = run_dir / "features" / f"{st}_cells.csv"
         mask_path = run_dir / "masks" / f"{st}_cells.tif"
         if not feat_path.exists() or not mask_path.exists():
             raise FileNotFoundError(f"Missing features or mask for stack {st}: {feat_path}, {mask_path}")
 
         raw_cells = pd.read_csv(feat_path)
+        flags = raw_cells["qc_flags"].fillna("")
+        # a "nucleated cell" neighbour: >= 1 whole nucleus and itself not a fragment / dim / single-plane object
+        # (border- or z-cut cells still count: they are physically present)
+        nucleated = (raw_cells["n_nuclei"] >= 1) & ~flags.str.contains(WHOLE_EXCLUDE)
         valid_nuc = raw_cells[raw_cells["n_nuclei"] >= 1]
         all_pts_by_stack[st] = valid_nuc[["x_um", "y_um", "z_um"]].to_numpy(dtype=float)
+        nucleated_ids = set(raw_cells.loc[nucleated, "label"].astype(int))
 
         lbl = tifffile.imread(mask_path)
         nz, ny, nx = lbl.shape
         dx = float(meta["dx_um"])
+        dy = float(meta.get("dy_um", dx))
         dz = float(meta["dz_um"])
-        dims_by_stack[st] = (nx * dx, ny * dx, nz * dz)
+        dims_by_stack[st] = (nx * dx, ny * dy, nz * dz)
+        half_vox_by_stack[st] = (0.5 * dx, 0.5 * dy, 0.5 * dz)  # regionprops centroids sit at voxel centres i * s
 
         adj = _compute_6conn_mask_adjacency(lbl)
         for i in df.index[df["stack"] == st]:
-            lid = int(df.loc[i, "label"])
-            nbrs_m = adj.get(lid, set())
-            touches_cell[i] = int(len(nbrs_m) > 0)
-            n_touching_masks[i] = len(nbrs_m)
+            nbrs = adj.get(int(df.at[i, "label"]), set())
+            n_touching_any[i] = len(nbrs)
+            n_touching[i] = sum(1 for v in nbrs if v in nucleated_ids)
+            touches_cell[i] = int(n_touching[i] > 0)
 
-        fov_area_mm2 = (nx * dx / 1000.0) * (ny * dx / 1000.0)
+        # z-end truncation: eligible = nucleated cells that would be PASS but for z_end_cut. This is the same set as
+        # segment_lif_3d.py summary `frac_nucleated_cells_z_end_cut` (whole, xy-interior, not oversized, nucleated).
+        fl = flags.map(_flag_set)
+        eligible = (raw_cells["n_nuclei"] >= 1) & fl.map(lambda s: not (s - {"z_end_cut"}))
+        zc = eligible & fl.map(lambda s: "z_end_cut" in s)
+        zrow = dict(condition=cond, stack=st, n_eligible=int(eligible.sum()), n_z_end_cut=int(zc.sum()),
+                    frac_z_end_cut=float(zc.sum() / eligible.sum()) if eligible.sum() else np.nan, depth_um=nz * dz)
+        if {"touches_z_lo", "touches_z_hi"} <= set(raw_cells.columns):
+            zrow["n_z_cut_lo"] = int((zc & raw_cells["touches_z_lo"].astype(bool)).sum())
+            zrow["n_z_cut_hi"] = int((zc & raw_cells["touches_z_hi"].astype(bool)).sum())
+        zcut_rows.append(zrow)
+
+        fov_area_mm2 = (nx * dx / 1000.0) * (ny * dy / 1000.0)
         fov_depth_um = nz * dz
         fov_vol_mm3 = fov_area_mm2 * (fov_depth_um / 1000.0)
-        acq = meta.get("acquisition", [])
-        nuc_laser = float(acq[0]["laser_pct"][0]) if len(acq) > 0 and acq[0].get("laser_pct") else np.nan
-        act_laser = float(acq[1]["laser_pct"][0]) if len(acq) > 1 and acq[1].get("laser_pct") else np.nan
-
         n_all = int(len(valid_nuc))
         n_pass = int((df["stack"] == st).sum())
         stack_rows.append(
             dict(
                 condition=cond,
                 stack=st,
+                gel=gel_map.get(st, cond),
                 nx=int(nx),
                 ny=int(ny),
                 nz=int(nz),
@@ -232,8 +681,12 @@ def attach_spatial_covariates(run_dir: Path, cel: pd.DataFrame) -> tuple[pd.Data
                 fov_area_mm2=fov_area_mm2,
                 fov_depth_um=fov_depth_um,
                 fov_vol_mm3=fov_vol_mm3,
-                nuc_laser_pct=nuc_laser,
-                act_laser_pct=act_laser,
+                nuc_laser_pct=_meta_value(meta, "laser_405_pct", 0),
+                act_laser_pct=_meta_value(meta, "laser_561_pct", 1),
+                hyd_gain_master=_meta_value(meta, "hyd_gain_master"),
+                z_reversed=meta.get("z_reversed", np.nan),
+                stage_x_mm=_meta_value(meta, "stage_x_mm"),
+                stage_y_mm=_meta_value(meta, "stage_y_mm"),
                 n_cells_pass=n_pass,
                 n_cells_all_nuc=n_all,
                 stack_density_mm2=n_all / fov_area_mm2,
@@ -244,69 +697,84 @@ def attach_spatial_covariates(run_dir: Path, cel: pd.DataFrame) -> tuple[pd.Data
     fov_df = pd.DataFrame(stack_rows)
     fov_df["condition"] = pd.Categorical(fov_df["condition"], categories=CONDS, ordered=True)
     fov_df = fov_df.sort_values(["condition", "stack"]).reset_index(drop=True)
+    zcut_df = pd.DataFrame(zcut_rows)
+    zcut_df["condition"] = pd.Categorical(zcut_df["condition"], categories=CONDS, ordered=True)
+    zcut_df = zcut_df.sort_values(["condition", "stack"]).reset_index(drop=True)
 
-    # Precompute 3D sphere offset grid (R=75 um) for exact inside-FOV spherical volume fraction
-    r_sph = 75.0
-    g1d = np.linspace(-r_sph, r_sph, 25)
-    gx, gy, gz = np.meshgrid(g1d, g1d, g1d, indexing="ij")
-    in_sph = (gx ** 2 + gy ** 2 + gz ** 2) <= r_sph ** 2
-    sph_pts = np.column_stack([gx[in_sph], gy[in_sph], gz[in_sph]])
-    sphere_vol_mm3 = (4.0 / 3.0) * np.pi * ((r_sph / 1000.0) ** 3)
-
-    local_nbr = np.zeros(len(df), dtype=float)
-    vol_frac = np.zeros(len(df), dtype=float)
-    n_0_30 = np.zeros(len(df), dtype=float)
-    n_30_75 = np.zeros(len(df), dtype=float)
-    n_75_150 = np.zeros(len(df), dtype=float)
+    r_in, r_mid, r_out = SHELL_EDGES_UM
+    v_in = {r: np.zeros(len(df), dtype=float) for r in SHELL_EDGES_UM}
+    counts = {r: np.zeros(len(df), dtype=float) for r in SHELL_EDGES_UM}
     nn1 = np.full(len(df), np.nan, dtype=float)
+    w_z = np.ones(len(df), dtype=float)
+    w_xy = np.ones(len(df), dtype=float)
+    has_bbox_xy = {"bbox_x_extent_um", "bbox_y_extent_um"} <= set(df.columns)
 
     for st, idx in df.groupby("stack", observed=True).groups.items():
+        idx = np.asarray(idx)
         pts_pass = df.loc[idx, ["x_um", "y_um", "z_um"]].to_numpy(dtype=float)
         pts_all = all_pts_by_stack[st]
         lx, ly, lz = dims_by_stack[st]
+        hx, hy, hz = half_vox_by_stack[st]
         tree = cKDTree(pts_all)
-
-        c30 = np.array([max(0, len(c) - 1) for c in tree.query_ball_point(pts_pass, r=30.0)], dtype=float)
-        c75 = np.array([max(0, len(c) - 1) for c in tree.query_ball_point(pts_pass, r=75.0)], dtype=float)
-        c150 = np.array([max(0, len(c) - 1) for c in tree.query_ball_point(pts_pass, r=150.0)], dtype=float)
-        local_nbr[idx] = c75
-        n_0_30[idx] = c30
-        n_30_75[idx] = np.maximum(0.0, c75 - c30)
-        n_75_150[idx] = np.maximum(0.0, c150 - c75)
-
+        for r in SHELL_EDGES_UM:
+            counts[r][idx] = [max(0, len(c) - 1) for c in tree.query_ball_point(pts_pass, r=r)]
         if len(pts_all) >= 2:
             dists, _ = tree.query(pts_pass, k=2)
             nn1[idx] = dists[:, 1]
-
         for k_i, row_i in enumerate(idx):
-            q = sph_pts + pts_pass[k_i]
-            inside = (q[:, 0] >= 0.0) & (q[:, 0] <= lx) & (q[:, 1] >= 0.0) & (q[:, 1] <= ly) & (q[:, 2] >= 0.0) & (q[:, 2] <= lz)
-            vol_frac[row_i] = max(float(inside.mean()), 1e-3)
+            ctr = (pts_pass[k_i, 0] + hx, pts_pass[k_i, 1] + hy, pts_pass[k_i, 2] + hz)
+            for r in SHELL_EDGES_UM:
+                v_in[r][row_i] = sphere_box_volume(ctr, r, (lx, ly, lz))
+        w_z[idx] = containment_weight(df.loc[idx, "z_extent_um"].to_numpy(dtype=float), lz)
+        if has_bbox_xy:
+            bx = df.loc[idx, "bbox_x_extent_um"].to_numpy(dtype=float)
+            by = df.loc[idx, "bbox_y_extent_um"].to_numpy(dtype=float)
+            w_xy[idx] = 1.0 / np.maximum(((lx - bx) / lx) * ((ly - by) / ly), 0.05)
 
-    df["local_nbr_75um"] = local_nbr
-    df["local_density_kmm3"] = (local_nbr / sphere_vol_mm3) / 1000.0
-    df["fov_sph_vol_frac"] = vol_frac
-    df["true_local_dens_mm3"] = local_nbr / (sphere_vol_mm3 * vol_frac)
-    df["n_0_30"] = n_0_30
-    df["n_30_75"] = n_30_75
-    df["n_75_150"] = n_75_150
+    um3_to_mm3 = 1e-9
+    ball = {r: (4.0 / 3.0) * np.pi * r ** 3 for r in SHELL_EDGES_UM}
+    df["local_nbr_75um"] = counts[r_mid]
+    df["local_density_kmm3"] = (counts[r_mid] / (ball[r_mid] * um3_to_mm3)) / 1000.0
+    df["fov_sph_vol_frac"] = v_in[r_mid] / ball[r_mid]
+    df["true_local_dens_mm3"] = counts[r_mid] / np.maximum(v_in[r_mid] * um3_to_mm3, 1e-12)
+    df["n_0_30"] = counts[r_in]
+    df["n_30_75"] = np.maximum(0.0, counts[r_mid] - counts[r_in])
+    df["n_75_150"] = np.maximum(0.0, counts[r_out] - counts[r_mid])
+    df["shell_frac_0_30"] = v_in[r_in] / ball[r_in]
+    df["shell_frac_30_75"] = (v_in[r_mid] - v_in[r_in]) / (ball[r_mid] - ball[r_in])
+    df["shell_frac_75_150"] = (v_in[r_out] - v_in[r_mid]) / (ball[r_out] - ball[r_mid])
+    df["dens_0_30_mm3"] = df["n_0_30"] / np.maximum(v_in[r_in] * um3_to_mm3, 1e-12)
+    df["dens_30_75_mm3"] = df["n_30_75"] / np.maximum((v_in[r_mid] - v_in[r_in]) * um3_to_mm3, 1e-12)
+    df["dens_75_150_mm3"] = df["n_75_150"] / np.maximum((v_in[r_out] - v_in[r_mid]) * um3_to_mm3, 1e-12)
     df["touches_cell"] = touches_cell
-    df["n_touching_masks"] = n_touching_masks
+    df["n_touching_masks"] = n_touching
+    df["n_touching_any"] = n_touching_any
+    df["touches_any_mask"] = (n_touching_any > 0).astype(int)
     df["nn1_um"] = nn1
+    df["w_ml_z"] = w_z
+    df["w_ml_xy"] = w_xy
+    df["w_ml"] = w_z * w_xy
+    df["gel"] = df["stack"].map(lambda s: gel_map.get(s, stack_condition(s)))
     df = df.merge(fov_df[["stack", "fov_depth_um", "stack_density_mm2", "stack_density_mm3"]], on="stack", how="left")
 
-    df["local_density_z"] = (df["local_nbr_75um"] - df["local_nbr_75um"].mean()) / df["local_nbr_75um"].std(ddof=1)
-    df["true_local_dens_z"] = (df["true_local_dens_mm3"] - df["true_local_dens_mm3"].mean()) / df["true_local_dens_mm3"].std(ddof=1)
-    df["n_touch_z"] = (df["n_touching_masks"] - df["n_touching_masks"].mean()) / df["n_touching_masks"].std(ddof=1)
-    df["act_snr_z"] = (df["act_snr"] - df["act_snr"].mean()) / df["act_snr"].std(ddof=1)
-    df["stack_density_z"] = (df["stack_density_mm3"] - df["stack_density_mm3"].mean()) / df["stack_density_mm3"].std(ddof=1)
-    df["z_um_z"] = (df["z_um"] - df["z_um"].mean()) / df["z_um"].std(ddof=1)
+    dcol = depth_column(df)
+    df["depth_source"] = dcol
+
+    def zs(s: pd.Series) -> pd.Series:
+        return (s - s.mean()) / s.std(ddof=1)
+
+    df["local_density_z"] = zs(df["local_nbr_75um"])
+    df["true_local_dens_z"] = zs(df["true_local_dens_mm3"])
+    df["n_touch_z"] = zs(df["n_touching_masks"])
+    df["act_snr_z"] = zs(df["act_snr"])
+    df["stack_density_z"] = zs(df["stack_density_mm3"])
+    df["z_depth_z"] = zs(df[dcol])
     df["log_ar_xy"] = np.log(df["aspect_ratio_xy"])
-    return df, fov_df
+    return df, fov_df, zcut_df
 
 
 # ---------------------------------------------------------------------------
-# 2B. Tail fractions beyond biologically & elastic-anchored thresholds
+# 2B. Tail fractions beyond fixed and E-anchored (mean ± 1.5 SD) thresholds
 # ---------------------------------------------------------------------------
 
 def compute_tail_fractions(df: pd.DataFrame, rng: np.random.Generator) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -314,24 +782,31 @@ def compute_tail_fractions(df: pd.DataFrame, rng: np.random.Generator) -> tuple[
     df = df.copy()
     e_sub = df[df["condition"] == "E"]
 
+    # Raw solidity/sphericity are capped by voxelization in a size-dependent way, so a fixed 0.70 cut on the raw scale
+    # means different things for small and large cells. The *_rel specs (value / digitized-sphere ceiling) are the
+    # size-adjusted versions; they get only the E-anchored rule (no fixed cut is defined on that scale).
     specs = [
-        ("solidity_3d", "lt", 0.70, "Solidity < 0.70"),
+        ("solidity_3d", "lt", 0.70, "Solidity < 0.70 (raw, digitization-capped)"),
         ("circularity_2d", "lt", 0.70, "Circularity < 0.70"),
         ("aspect_ratio_xy", "gt", 1.75, "Aspect Ratio XY > 1.75"),
-        ("sphericity_3d", "lt", 0.70, "Sphericity < 0.70"),
+        ("sphericity_3d", "lt", 0.70, "Sphericity < 0.70 (raw, digitization-capped)"),
+        ("solidity_rel", "lt", None, None),
+        ("sphericity_rel", "lt", None, None),
     ]
+    specs = [s for s in specs if s[0] in df.columns and df[s[0]].notna().any()]
 
     rules = []
     for col, direction, fixed_thr, label in specs:
-        rules.append(dict(
-            rule=f"{col}_{direction}_fixed",
-            metric=col,
-            anchor_type="fixed",
-            direction=direction,
-            threshold=float(fixed_thr),
-            label=label,
-            flag_col=f"tail_{col}_fixed",
-        ))
+        if fixed_thr is not None:
+            rules.append(dict(
+                rule=f"{col}_{direction}_fixed",
+                metric=col,
+                anchor_type="fixed",
+                direction=direction,
+                threshold=float(fixed_thr),
+                label=label,
+                flag_col=f"tail_{col}_fixed",
+            ))
         mu_e = float(e_sub[col].mean())
         sd_e = float(e_sub[col].std(ddof=1))
         thr_15 = (mu_e - 1.5 * sd_e) if direction == "lt" else (mu_e + 1.5 * sd_e)
@@ -428,19 +903,32 @@ def compute_tail_fractions(df: pd.DataFrame, rng: np.random.Generator) -> tuple[
             )
 
     cond_df = pd.DataFrame(cond_rows)
+    # Holm across the non-reference contrasts of each rule (exact Mann-Whitney on stack fractions)
+    cond_df["p_stack_vs_E_holm"] = np.nan
+    for _, g in cond_df.groupby("rule"):
+        nonref = g.index[g["condition"] != REF]
+        cond_df.loc[nonref, "p_stack_vs_E_holm"] = holm_adjust(cond_df.loc[nonref, "p_stack_vs_E"].to_numpy())
     cond_df["condition"] = pd.Categorical(cond_df["condition"], categories=CONDS, ordered=True)
     return df, stack_df, cond_df
 
 
 # ---------------------------------------------------------------------------
-# 2C. Pooled 2-component Gaussian Mixture Model
+# 2C. Pooled Gaussian mixtures (K = 1..5) and the two-component descriptive summary
 # ---------------------------------------------------------------------------
+
+GMM_K_RANGE = (1, 2, 3, 4, 5)
+
 
 def fit_pooled_gmm(
     df: pd.DataFrame,
     rng: np.random.Generator,
+    unit_col: str = "stack",
 ) -> tuple[pd.DataFrame, dict, pd.DataFrame, pd.DataFrame]:
-    """Fit pooled 2-component GMM on (solidity_3d, circularity_2d, log_ar_xy) across all 613 cells."""
+    """Fit pooled GMMs (K = 1..5) on standardized (solidity_3d, circularity_2d, log_ar_xy) and report the BIC-selected K
+    (plus the same scan with size-adjusted solidity_rel as a sensitivity check).
+
+    The K = 2 fit is kept only as a two-component descriptive summary (rounded vs protrusive/elongated); a BIC gain of
+    K = 2 over K = 1 is not evidence of discrete states (bounded, skewed features also produce it)."""
     df = df.copy()
     feat_cols = ["solidity_3d", "circularity_2d", "log_ar_xy"]
     scaler = StandardScaler()
@@ -448,11 +936,25 @@ def fit_pooled_gmm(
 
     ic_table = {}
     models = {}
-    for k in (1, 2, 3):
+    for k in GMM_K_RANGE:
         gm = GaussianMixture(n_components=k, covariance_type="full", n_init=50, random_state=RNG_SEED)
         gm.fit(X_z)
         models[k] = gm
-        ic_table[f"k{k}"] = dict(bic=float(gm.bic(X_z)), aic=float(gm.aic(X_z)), log_likelihood=float(gm.score(X_z) * len(X_z)))
+        ic_table[f"k{k}"] = dict(bic=float(gm.bic(X_z)), aic=float(gm.aic(X_z)), log_likelihood=float(gm.score(X_z) * len(X_z)),
+                                 n_params=int(gm._n_parameters()), converged=bool(gm.converged_))
+    bic_k = min(GMM_K_RANGE, key=lambda k: ic_table[f"k{k}"]["bic"])
+    aic_k = min(GMM_K_RANGE, key=lambda k: ic_table[f"k{k}"]["aic"])
+
+    # Sensitivity: the same K scan with size-adjusted solidity (solidity_rel = value / digitized-sphere ceiling)
+    sens_rel = None
+    if "solidity_rel" in df.columns and df["solidity_rel"].notna().all():
+        X_rel = StandardScaler().fit_transform(df[["solidity_rel", "circularity_2d", "log_ar_xy"]].to_numpy(dtype=float))
+        bic_rel = {}
+        for k in GMM_K_RANGE:
+            gm_r = GaussianMixture(n_components=k, covariance_type="full", n_init=50, random_state=RNG_SEED).fit(X_rel)
+            bic_rel[f"k{k}"] = float(gm_r.bic(X_rel))
+        sens_rel = dict(features=["solidity_rel", "circularity_2d", "log_ar_xy"], bic=bic_rel,
+                        bic_selected_k=int(min(GMM_K_RANGE, key=lambda k: bic_rel[f"k{k}"])))
 
     g2 = models[2]
     probs = g2.predict_proba(X_z)
@@ -521,8 +1023,11 @@ def fit_pooled_gmm(
         scaler_mean=scaler.mean_.tolist(),
         scaler_scale=scaler.scale_.tolist(),
         ic_table=ic_table,
+        bic_selected_k=int(bic_k),
+        aic_selected_k=int(aic_k),
         delta_bic_1_to_2=float(ic_table["k1"]["bic"] - ic_table["k2"]["bic"]),
         delta_bic_2_to_3=float(ic_table["k2"]["bic"] - ic_table["k3"]["bic"]),
+        two_component_note="two-component summary, not evidence of discrete states",
         protrusive_component_index=prot_idx,
         components=comp_stats,
         shape_pc1_explained_var=float(pca.explained_variance_ratio_[0]),
@@ -531,6 +1036,7 @@ def fit_pooled_gmm(
             "neg_circularity_2d": float(loadings[1]),
             "log_ar_xy": float(loadings[2]),
         },
+        sensitivity_solidity_rel=sens_rel,
         sensitivity_raw_ar=dict(
             delta_bic_1_to_2=float(g1_raw.bic(X_raw_z) - g2_raw.bic(X_raw_z)),
             w_protrusive_by_condition=sens_w,
@@ -604,7 +1110,19 @@ def fit_pooled_gmm(
             )
         )
     gmm_cond_df = pd.DataFrame(cond_rows)
+    # unit-level (stack or gel) test of the protrusive weight across conditions: OLS on unit means
+    ols_w, ols_info = fit_unit_mean_ols(df, "p_protrusive", unit_col)
+    gmm_cond_df["p_unit_ols_F"] = ols_info["f_p"]
+    gmm_cond_df["unit"] = unit_col
+    gmm_cond_df = gmm_cond_df.merge(
+        ols_w[["condition", "p", "p_holm"]].rename(columns={"p": "p_unit_ols_vs_E", "p_holm": "p_unit_ols_vs_E_holm"}),
+        on="condition", how="left")
+    p_mw = gmm_cond_df["condition"] != REF
+    gmm_cond_df["p_stack_vs_E_holm"] = np.nan
+    gmm_cond_df.loc[p_mw, "p_stack_vs_E_holm"] = holm_adjust(gmm_cond_df.loc[p_mw, "p_stack_vs_E"].to_numpy())
     gmm_cond_df["condition"] = pd.Categorical(gmm_cond_df["condition"], categories=CONDS, ordered=True)
+    gmm_info["unit_ols_F_p_protrusive"] = float(ols_info["f_p"])
+    gmm_info["unit_kw_p_protrusive"] = float(ols_info["kw_p"])
     return df, gmm_info, gmm_stack_df, gmm_cond_df
 
 
@@ -613,34 +1131,51 @@ def fit_pooled_gmm(
 # ---------------------------------------------------------------------------
 
 def _fit_mixedlm_robust(formula: str, data: pd.DataFrame, group_col: str = "stack"):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        md = smf.mixedlm(formula, data, groups=data[group_col])
-        last_res = None
-        for reml_flag in (True, False):
-            for method in ("powell", "lbfgs", "nm"):
+    """Fit MixedLM trying REML then ML with several optimizers; warnings are captured (not suppressed) per attempt.
+
+    Returns (result, info) with info = {reml, method, warnings: [...] of the returned fit, n_attempts}."""
+    attempts = 0
+    last = None
+    for reml_flag in (True, False):
+        for method in ("powell", "lbfgs", "nm"):
+            attempts += 1
+            with warnings.catch_warnings(record=True) as wlist:
+                warnings.simplefilter("always")
+                md = smf.mixedlm(formula, data, groups=data[group_col])
                 res = md.fit(reml=reml_flag, method=method)
-                last_res = res
-                if res.converged and np.all(np.isfinite(res.fe_params)) and np.all(np.isfinite(res.bse_fe)):
-                    return res
-        return last_res
+            msgs = sorted({f"{w.category.__name__}: {str(w.message).splitlines()[0][:120]}" for w in wlist})
+            last = (res, dict(reml=reml_flag, method=method, warnings=msgs, n_attempts=attempts))
+            if res.converged and np.all(np.isfinite(res.fe_params)) and np.all(np.isfinite(res.bse_fe)):
+                return last
+    return last
+
+
+def _is_boundary(re_var: float, resid_var: float) -> bool:
+    icc = re_var / (re_var + resid_var) if (re_var + resid_var) > 0 else 0.0
+    return bool(re_var < 1e-3 * resid_var or icc < 0.01)
 
 
 def _run_mixedlm_suite(
     data: pd.DataFrame,
     outcomes: list[str],
     model_specs: list[tuple[str, str]],
+    group_col: str = "stack",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Fit REML MixedLM models across outcomes & specs, returning Wald + conservative t(df) inference and EMMs."""
-    n_stacks = int(data["stack"].nunique())
-    df_conserv = max(1, n_stacks - len(CONDS))
+    """MixedLM (random intercept per `group_col`) across outcomes & specs: Wald and t(df = n_groups - n_conditions)
+    inference, Holm across the condition contrasts of each outcome x model, captured warnings, boundary flags, EMMs."""
+    n_groups = int(data[group_col].nunique())
+    n_conds = int(data["condition"].astype(str).nunique())
+    df_conserv = max(1, n_groups - n_conds)
     t_crit = float(t_dist.ppf(0.975, df=df_conserv))
 
     me_rows = []
     emm_rows = []
     for out in outcomes:
+        if out not in data.columns or data[out].notna().sum() < n_groups + 2:
+            continue
+        d_out = data.dropna(subset=[out])
         for m_name, rhs in model_specs:
-            res = _fit_mixedlm_robust(f"{out} ~ {rhs}", data)
+            res, info = _fit_mixedlm_robust(f"{out} ~ {rhs}", d_out, group_col)
             re_var = float(res.cov_re.iloc[0, 0])
             resid_var = float(res.scale)
             icc = re_var / (re_var + resid_var) if (re_var + resid_var) > 0 else 0.0
@@ -648,15 +1183,17 @@ def _run_mixedlm_suite(
             fe = res.fe_params
             se = res.bse_fe
             ci = res.conf_int()
+            boundary = _is_boundary(re_var, resid_var)
 
+            block = []
             for term in fe.index:
-                clean_term = term.replace("C(condition, Treatment('E'))[T.", "cond_").rstrip("]")
+                clean_term = term.replace(f"{COND_TERM}[T.", "cond_").rstrip("]")
                 coef = float(fe[term])
                 se_v = float(se[term])
                 t_val = float(res.tvalues[term])
                 p_wald = float(res.pvalues[term])
                 p_t_cons = float(2.0 * (1.0 - t_dist.cdf(abs(t_val), df=df_conserv)))
-                me_rows.append(
+                block.append(
                     dict(
                         outcome=out,
                         model=m_name,
@@ -672,21 +1209,36 @@ def _run_mixedlm_suite(
                         p_wald=p_wald,
                         df_conserv=df_conserv,
                         p_t_conserv=p_t_cons,
-                        re_var_stack=re_var,
+                        re_var_group=re_var,
                         resid_var=resid_var,
                         icc=float(icc),
                         resid_kurt=resid_kurt,
                         converged=bool(res.converged),
-                        boundary_re=bool(re_var < 1e-8),
+                        boundary_re=boundary,
+                        fit_reml=bool(info["reml"]),
+                        fit_method=info["method"],
+                        n_fit_attempts=int(info["n_attempts"]),
+                        fit_warnings=" | ".join(info["warnings"]),
+                        n_fit_warnings=len(info["warnings"]),
+                        group_col=group_col,
+                        n_groups=n_groups,
+                        n_obs=int(res.nobs),
                     )
                 )
+            cond_idx = [i for i, r in enumerate(block) if r["term"].startswith("cond_")]
+            adj = holm_adjust([block[i]["p_t_conserv"] for i in cond_idx])
+            for i, pa in zip(cond_idx, adj, strict=True):
+                block[i]["p_t_holm"] = float(pa)
+            me_rows.extend(block)
 
             cov_fe = res.cov_params().loc[fe.index, fe.index].to_numpy(dtype=float)
             for cond in CONDS:
+                t_key = f"{COND_TERM}[T.{cond}]"
+                if cond != REF and t_key not in fe.index:
+                    continue
                 vec = np.zeros(len(fe), dtype=float)
                 vec[0] = 1.0
-                if cond != "E":
-                    t_key = f"C(condition, Treatment('E'))[T.{cond}]"
+                if cond != REF:
                     vec[list(fe.index).index(t_key)] = 1.0
                 emm_val = float(vec @ fe.to_numpy(dtype=float))
                 emm_se = float(np.sqrt(max(0.0, vec @ cov_fe @ vec)))
@@ -706,137 +1258,198 @@ def _run_mixedlm_suite(
     return pd.DataFrame(me_rows), pd.DataFrame(emm_rows)
 
 
-def compute_isolated_vs_touching_summary(df: pd.DataFrame, rng: np.random.Generator) -> pd.DataFrame:
-    """Summarize morphology for isolated (touches_cell==0) vs touching (touches_cell==1) cells by condition."""
+def compute_isolated_vs_touching_summary(df: pd.DataFrame, rng: np.random.Generator, unit_col: str = "stack") -> pd.DataFrame:
+    """Morphology of isolated vs touching cells by condition, under the primary contact definition (nucleated-cell
+    neighbours, `touches_cell`) and the legacy any-mask definition (`touches_any_mask`) for comparison."""
     rows = []
-    for touch_flag, group_label in [(0, "isolated"), (1, "touching")]:
-        sub_g = df[df["touches_cell"] == touch_flag]
-        for cond in CONDS:
-            c_df = sub_g[sub_g["condition"] == cond]
-            lo_w, hi_w = _cluster_bootstrap_mean_ci(c_df, "p_protrusive", rng)
-            rows.append(
-                dict(
-                    contact_state=group_label,
-                    touches_cell=touch_flag,
-                    condition=cond,
-                    n_cells=int(len(c_df)),
-                    n_stacks=int(c_df["stack"].nunique()),
-                    w_protrusive=float(c_df["p_protrusive"].mean()) if len(c_df) else np.nan,
-                    w_cluster_boot_lo=lo_w,
-                    w_cluster_boot_hi=hi_w,
-                    mean_solidity_3d=float(c_df["solidity_3d"].mean()) if len(c_df) else np.nan,
-                    mean_circularity_2d=float(c_df["circularity_2d"].mean()) if len(c_df) else np.nan,
-                    mean_aspect_ratio_xy=float(c_df["aspect_ratio_xy"].mean()) if len(c_df) else np.nan,
-                    mean_eq_diam_um=float(c_df["eq_diam_um"].mean()) if len(c_df) else np.nan,
-                    mean_z_to_xy_ratio=float(c_df["z_to_xy_ratio"].mean()) if len(c_df) else np.nan,
+    for contact_def, col in [("nucleated_neighbour", "touches_cell"), ("any_mask", "touches_any_mask")]:
+        if col not in df.columns:
+            continue
+        for touch_flag, group_label in [(0, "isolated"), (1, "touching")]:
+            sub_g = df[df[col] == touch_flag]
+            for cond in CONDS:
+                c_df = sub_g[sub_g["condition"] == cond]
+                per_unit = c_df.groupby(unit_col, observed=True).size()
+                lo_w, hi_w = _cluster_bootstrap_mean_ci(c_df, "p_protrusive", rng)
+                rows.append(
+                    dict(
+                        contact_def=contact_def,
+                        contact_state=group_label,
+                        touches_cell=touch_flag,
+                        condition=cond,
+                        n_cells=int(len(c_df)),
+                        frac_of_condition_cells=float(len(c_df) / max(1, int((df["condition"] == cond).sum()))),
+                        n_stacks=int(c_df["stack"].nunique()),
+                        min_cells_per_stack=int(per_unit.min()) if len(per_unit) else 0,
+                        max_cells_per_stack=int(per_unit.max()) if len(per_unit) else 0,
+                        w_protrusive=float(c_df["p_protrusive"].mean()) if len(c_df) else np.nan,
+                        w_cluster_boot_lo=lo_w,
+                        w_cluster_boot_hi=hi_w,
+                        mean_solidity_3d=float(c_df["solidity_3d"].mean()) if len(c_df) else np.nan,
+                        mean_circularity_2d=float(c_df["circularity_2d"].mean()) if len(c_df) else np.nan,
+                        mean_aspect_ratio_xy=float(c_df["aspect_ratio_xy"].mean()) if len(c_df) else np.nan,
+                        mean_eq_diam_um=float(c_df["eq_diam_um"].mean()) if len(c_df) else np.nan,
+                        mean_z_to_xy_ratio=float(c_df["z_to_xy_ratio"].mean()) if len(c_df) else np.nan,
+                    )
                 )
-            )
     out = pd.DataFrame(rows)
     out["condition"] = pd.Categorical(out["condition"], categories=CONDS, ordered=True)
     return out
 
 
+CELL_OUTCOMES = [
+    "solidity_3d",
+    "solidity_rel",
+    "circularity_2d",
+    "aspect_ratio_xy",
+    "log_ar_xy",
+    "sphericity_3d",
+    "sphericity_rel",
+    "p_protrusive",
+    "shape_pc1",
+    "z_to_xy_ratio",
+    "z_to_xy_rel_nucleus",
+    "eq_diam_um",
+]
+MODEL_SPECS = [
+    ("unadjusted", COND_TERM),
+    ("adj_true_density_z", f"{COND_TERM} + true_local_dens_z + z_depth_z"),
+    ("adj_density_touch_z", f"{COND_TERM} + true_local_dens_z + n_touch_z + z_depth_z"),
+    ("adj_density_touch_snr_z", f"{COND_TERM} + true_local_dens_z + n_touch_z + act_snr_z + z_depth_z"),
+    ("adj_stack_density_z", f"{COND_TERM} + stack_density_z + z_depth_z"),
+]
+MODEL_ROLE = {
+    "unadjusted": "secondary (cell-level MixedLM)",
+    "adj_true_density_z": "secondary: adjusts local density + height (density may itself be condition-dependent)",
+    "adj_density_touch_z": "sensitivity: adjusts post-treatment, outcome-linked mask contact (mediator), not confound removal",
+    "adj_density_touch_snr_z": "sensitivity: adds per-mask actin SNR (post-treatment), not confound removal",
+    "adj_stack_density_z": "secondary: adjusts stack density + height",
+}
+
+
 def fit_mixed_effects_models(
     df: pd.DataFrame,
     rng: np.random.Generator,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Fit full & isolated-cell hierarchical mixed-effects models and logistic GEE/GLMM."""
-    outcomes = [
-        "solidity_3d",
-        "circularity_2d",
-        "aspect_ratio_xy",
-        "log_ar_xy",
-        "sphericity_3d",
-        "p_protrusive",
-        "shape_pc1",
-        "z_to_xy_ratio",
-        "eq_diam_um",
-    ]
-    model_specs = [
-        ("unadjusted", "C(condition, Treatment('E'))"),
-        ("adj_true_density_z", "C(condition, Treatment('E')) + true_local_dens_z + z_um_z"),
-        ("adj_density_touch_z", "C(condition, Treatment('E')) + true_local_dens_z + n_touch_z + z_um_z"),
-        ("adj_density_touch_snr_z", "C(condition, Treatment('E')) + true_local_dens_z + n_touch_z + act_snr_z + z_um_z"),
-        ("adj_stack_density_z", "C(condition, Treatment('E')) + stack_density_z + z_um_z"),
-    ]
-    me_df, emm_df = _run_mixedlm_suite(df, outcomes, model_specs)
+    unit_col: str = "stack",
+) -> dict[str, pd.DataFrame]:
+    """Primary unit-mean OLS, secondary MixedLM (full and isolated cells), and logistic GEE / Bayesian GLMM."""
+    outcomes = [o for o in CELL_OUTCOMES if o in df.columns]
 
-    # Isolated cells only (touches_cell == 0)
+    # Primary: one row per unit (stack, or gel when every condition has >= 2 gels)
+    ols_parts = [fit_unit_mean_ols(df, o, unit_col)[0] for o in outcomes]
+    ols_df = pd.concat([p for p in ols_parts if not p.empty], ignore_index=True)
+    ols_df["model"] = "unit_mean_ols"
+
+    me_df, emm_df = _run_mixedlm_suite(df, outcomes, MODEL_SPECS, group_col=unit_col)
+    me_df["model_role"] = me_df["model"].map(MODEL_ROLE)
+
+    # Isolated cells only: no 6-connected contact with any nucleated cell mask
     iso = df[df["touches_cell"] == 0].copy()
     iso["true_local_dens_z"] = (iso["true_local_dens_mm3"] - iso["true_local_dens_mm3"].mean()) / iso["true_local_dens_mm3"].std(ddof=1)
-    iso["z_um_z"] = (iso["z_um"] - iso["z_um"].mean()) / iso["z_um"].std(ddof=1)
-    iso_outcomes = ["solidity_3d", "circularity_2d", "aspect_ratio_xy", "p_protrusive", "shape_pc1", "z_to_xy_ratio"]
+    dcol = str(df["depth_source"].iloc[0]) if "depth_source" in df.columns else "z_um"
+    iso["z_depth_z"] = (iso[dcol] - iso[dcol].mean()) / iso[dcol].std(ddof=1)
+    iso_outcomes = [o for o in ["solidity_3d", "circularity_2d", "aspect_ratio_xy", "p_protrusive", "shape_pc1", "z_to_xy_ratio"]
+                    if o in iso.columns]
     iso_specs = [
-        ("unadjusted", "C(condition, Treatment('E'))"),
-        ("adj_true_density_z", "C(condition, Treatment('E')) + true_local_dens_z + z_um_z"),
+        ("unadjusted", COND_TERM),
+        ("adj_true_density_z", f"{COND_TERM} + true_local_dens_z + z_depth_z"),
     ]
-    me_iso_df, _ = _run_mixedlm_suite(iso, iso_outcomes, iso_specs)
-    iso_touch_df = compute_isolated_vs_touching_summary(df, rng)
+    me_iso_df, _ = _run_mixedlm_suite(iso, iso_outcomes, iso_specs, group_col=unit_col)
+    iso_ols_parts = [fit_unit_mean_ols(iso, o, unit_col)[0] for o in iso_outcomes]
+    ols_iso_df = pd.concat([p for p in iso_ols_parts if not p.empty], ignore_index=True)
+    ols_iso_df["model"] = "unit_mean_ols_isolated"
+    iso_touch_df = compute_isolated_vs_touching_summary(df, rng, unit_col)
 
-    # Binary protrusive state: cluster-robust Exchangeable GEE + BinomialBayesMixedGLM
+    # Binary protrusive state (two-component dichotomy): GEE with small-sample (Mancl-DeRouen) SEs + Bayesian GLMM
+    n_clusters = int(df[unit_col].nunique())
+    gee_cov = "bias_reduced" if n_clusters < 50 else "robust"
     log_rows = []
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        for m_tag, rhs in [
-            ("adj_true_density_z", "C(condition, Treatment('E')) + true_local_dens_z + z_um_z"),
-            ("adj_density_touch_z", "C(condition, Treatment('E')) + true_local_dens_z + n_touch_z + z_um_z"),
-        ]:
+    for m_tag, rhs in [
+        ("adj_true_density_z", f"{COND_TERM} + true_local_dens_z + z_depth_z"),
+        ("adj_density_touch_z", f"{COND_TERM} + true_local_dens_z + n_touch_z + z_depth_z"),
+    ]:
+        with warnings.catch_warnings(record=True) as wlist:
+            warnings.simplefilter("always")
             gee = smf.gee(
                 f"is_protrusive ~ {rhs}",
-                groups="stack",
+                groups=unit_col,
                 data=df,
                 family=sm.families.Binomial(),
                 cov_struct=sm.cov_struct.Exchangeable(),
-            ).fit()
-            ci_gee = gee.conf_int()
-            for term in gee.params.index:
-                clean_term = term.replace("C(condition, Treatment('E'))[T.", "cond_").rstrip("]")
-                est = float(gee.params[term])
-                se_v = float(gee.bse[term])
-                lo, hi = float(ci_gee.loc[term, 0]), float(ci_gee.loc[term, 1])
-                log_rows.append(
-                    dict(
-                        framework="GEE_Exchangeable",
-                        model=m_tag,
-                        term=clean_term,
-                        log_or=est,
-                        se=se_v,
-                        or_val=float(np.exp(est)),
-                        or_ci_lo=float(np.exp(lo)),
-                        or_ci_hi=float(np.exp(hi)),
-                        z=float(gee.tvalues[term]),
-                        p=float(gee.pvalues[term]),
-                    )
+            ).fit(cov_type=gee_cov)
+        gee_warn = " | ".join(sorted({f"{w.category.__name__}: {str(w.message).splitlines()[0][:120]}" for w in wlist}))
+        ci_gee = gee.conf_int()
+        block = []
+        for term in gee.params.index:
+            clean_term = term.replace(f"{COND_TERM}[T.", "cond_").rstrip("]")
+            est = float(gee.params[term])
+            lo, hi = float(ci_gee.loc[term, 0]), float(ci_gee.loc[term, 1])
+            block.append(
+                dict(
+                    framework="GEE_Exchangeable",
+                    model=m_tag,
+                    model_role=MODEL_ROLE.get(m_tag, ""),
+                    term=clean_term,
+                    log_or=est,
+                    se=float(gee.bse[term]),
+                    or_val=float(np.exp(est)),
+                    or_ci_lo=float(np.exp(lo)),
+                    or_ci_hi=float(np.exp(hi)),
+                    z=float(gee.tvalues[term]),
+                    p=float(gee.pvalues[term]),
+                    cov_type=gee_cov,
+                    n_clusters=n_clusters,
+                    cluster_col=unit_col,
+                    fit_warnings=gee_warn,
                 )
-
-            glmm = BinomialBayesMixedGLM.from_formula(
-                f"is_protrusive ~ {rhs}",
-                {"stack": "0 + C(stack)"},
-                df,
             )
-            glmm_res = glmm.fit_vb()
-            for term, est, se_v in zip(glmm.exog_names, glmm_res.fe_mean, glmm_res.fe_sd):
-                clean_term = term.replace("C(condition, Treatment('E'))[T.", "cond_").rstrip("]")
-                z_v = float(est / se_v)
-                p_v = float(2.0 * (1.0 - norm.cdf(abs(z_v))))
-                lo = float(est - 1.959963984540054 * se_v)
-                hi = float(est + 1.959963984540054 * se_v)
-                log_rows.append(
-                    dict(
-                        framework="BinomialBayesMixedGLM_VB",
-                        model=m_tag,
-                        term=clean_term,
-                        log_or=float(est),
-                        se=float(se_v),
-                        or_val=float(np.exp(est)),
-                        or_ci_lo=float(np.exp(lo)),
-                        or_ci_hi=float(np.exp(hi)),
-                        z=z_v,
-                        p=p_v,
-                    )
-                )
+        cond_idx = [i for i, r in enumerate(block) if r["term"].startswith("cond_")]
+        for i, pa in zip(cond_idx, holm_adjust([block[i]["p"] for i in cond_idx]), strict=True):
+            block[i]["p_holm"] = float(pa)
+        log_rows.extend(block)
 
-    return me_df, emm_df, pd.DataFrame(log_rows), me_iso_df, iso_touch_df
+        with warnings.catch_warnings(record=True) as wlist:
+            warnings.simplefilter("always")
+            glmm = BinomialBayesMixedGLM.from_formula(f"is_protrusive ~ {rhs}", {"grp": f"0 + C({unit_col})"}, df)
+            glmm_res = glmm.fit_vb()
+        glmm_warn = " | ".join(sorted({f"{w.category.__name__}: {str(w.message).splitlines()[0][:120]}" for w in wlist}))
+        block = []
+        for term, est, se_v in zip(glmm.exog_names, glmm_res.fe_mean, glmm_res.fe_sd, strict=True):
+            clean_term = term.replace(f"{COND_TERM}[T.", "cond_").rstrip("]")
+            z_v = float(est / se_v)
+            block.append(
+                dict(
+                    framework="BinomialBayesMixedGLM_VB",
+                    model=m_tag,
+                    model_role=MODEL_ROLE.get(m_tag, "") + "; variational posterior, approximate",
+                    term=clean_term,
+                    log_or=float(est),
+                    se=float(se_v),
+                    or_val=float(np.exp(est)),
+                    or_ci_lo=float(np.exp(est - 1.959963984540054 * se_v)),
+                    or_ci_hi=float(np.exp(est + 1.959963984540054 * se_v)),
+                    z=z_v,
+                    p=float(2.0 * (1.0 - norm.cdf(abs(z_v)))),
+                    cov_type="vb_posterior_sd",
+                    n_clusters=n_clusters,
+                    cluster_col=unit_col,
+                    fit_warnings=glmm_warn,
+                )
+            )
+        cond_idx = [i for i, r in enumerate(block) if r["term"].startswith("cond_")]
+        for i, pa in zip(cond_idx, holm_adjust([block[i]["p"] for i in cond_idx]), strict=True):
+            block[i]["p_holm"] = float(pa)
+        log_rows.extend(block)
+
+    return dict(
+        ols=ols_df,
+        me=me_df,
+        emm=emm_df,
+        log=pd.DataFrame(log_rows),
+        me_iso=me_iso_df,
+        ols_iso=ols_iso_df,
+        iso_touch=iso_touch_df,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -846,16 +1459,21 @@ def fit_mixed_effects_models(
 def compute_distribution_distances(
     df: pd.DataFrame,
     rng: np.random.Generator,
+    unit_col: str = "stack",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Compute Wasserstein-1 distances and q10/q25/q50/q75/q90 shift curves with cell & cluster bootstrap CIs."""
+    """Wasserstein-1 distances with unit-label (stack/gel) permutation p-values (Holm-adjusted) and q10-q90 shift
+    curves. Cell- and cluster-bootstrap CIs are descriptive only."""
     metrics = [
-        "solidity_3d",
-        "circularity_2d",
-        "aspect_ratio_xy",
-        "sphericity_3d",
-        "z_to_xy_ratio",
-        "eq_diam_um",
-        "p_protrusive",
+        m for m in [
+            "solidity_3d",
+            "circularity_2d",
+            "aspect_ratio_xy",
+            "sphericity_3d",
+            "z_to_xy_ratio",
+            "z_to_xy_rel_nucleus",
+            "eq_diam_um",
+            "p_protrusive",
+        ] if m in df.columns
     ]
     qs = np.array([10, 25, 50, 75, 90], dtype=float)
 
@@ -867,7 +1485,8 @@ def compute_distribution_distances(
         sd_e = float(df.loc[df["condition"] == "E", col].std(ddof=1))
         cond_arrays = {c: df.loc[df["condition"] == c, col].dropna().to_numpy(dtype=float) for c in CONDS}
         cond_stacks = {
-            c: [g[col].dropna().to_numpy(dtype=float) for _, g in df[df["condition"] == c].groupby("stack", observed=True)]
+            c: [a for a in (g[col].dropna().to_numpy(dtype=float)
+                            for _, g in df[df["condition"] == c].groupby(unit_col, observed=True)) if a.size]
             for c in CONDS
         }
 
@@ -897,15 +1516,8 @@ def compute_distribution_distances(
                     w_stk_b[b] = wasserstein_distance(ba, bb)
                 s_lo, s_hi = np.percentile(w_stk_b, [2.5, 97.5])
 
-                # Permutation p-value for vs E (and all pairs)
-                pooled = np.concatenate([va, vb])
-                na = va.size
-                ge_count = 0
-                for _ in range(N_BOOT):
-                    perm = rng.permutation(pooled)
-                    if wasserstein_distance(perm[:na], perm[na:]) >= w1:
-                        ge_count += 1
-                p_perm = float((ge_count + 1) / (N_BOOT + 1))
+                # Permutation test over whole units (stack/gel labels), never over cells
+                perm = stack_permutation_test(sa, sb, wasserstein_distance, rng=rng)
 
                 w1_rows.append(
                     dict(
@@ -919,7 +1531,14 @@ def compute_distribution_distances(
                         cell_boot_hi=float(c_hi),
                         cluster_boot_lo=float(s_lo),
                         cluster_boot_hi=float(s_hi),
-                        p_perm=p_perm,
+                        ci_note="bootstrap CIs descriptive only",
+                        p_perm=float(perm["p"]),
+                        p_perm_min_attainable=float(perm["p_min"]),
+                        n_perm=int(perm["n_perm"]),
+                        perm_exact=bool(perm["exact"]),
+                        perm_unit=unit_col,
+                        n_units_a=int(perm["n_a"]),
+                        n_units_b=int(perm["n_b"]),
                     )
                 )
 
@@ -964,7 +1583,14 @@ def compute_distribution_distances(
                     )
                 )
 
-    return pd.DataFrame(w1_rows), pd.DataFrame(q_rows)
+    w1_df = pd.DataFrame(w1_rows)
+    # Holm families: (a) every W1 test in this table; (b) the vs-E contrasts of each metric
+    w1_df["p_holm_all"] = holm_adjust(w1_df["p_perm"].to_numpy())
+    w1_df["p_holm_vsE_within_metric"] = np.nan
+    for _, g in w1_df[w1_df["vs_E"]].groupby("metric"):
+        w1_df.loc[g.index, "p_holm_vsE_within_metric"] = holm_adjust(g["p_perm"].to_numpy())
+    w1_df["holm_family_all"] = f"all {len(w1_df)} W1 tests"
+    return w1_df, pd.DataFrame(q_rows)
 
 
 # ---------------------------------------------------------------------------
@@ -1010,8 +1636,8 @@ def _plot_tail_panel(ax, tail_cond: pd.DataFrame, tail_stk: pd.DataFrame, rules:
 
             # Replicate stack points
             s_sub = tail_stk[(tail_stk["rule"] == rule_name) & (tail_stk["condition"] == cond)].sort_values("stack")
-            stk_jit = np.linspace(-0.025, 0.025, len(s_sub)) if len(s_sub) > 1 else [0.0]
-            for m_i, ((_, sr), j_off) in enumerate(zip(s_sub.iterrows(), stk_jit)):
+            stk_jit = np.linspace(-0.025, 0.025, len(s_sub)) if len(s_sub) > 1 else [0.0] * len(s_sub)
+            for m_i, ((_, sr), j_off) in enumerate(zip(s_sub.iterrows(), stk_jit, strict=True)):
                 ax.scatter(
                     [x + j_off],
                     [100.0 * float(sr["fraction"])],
@@ -1063,11 +1689,12 @@ def render_fig4(
     gmm_cond: pd.DataFrame,
     me_df: pd.DataFrame,
     out_base: Path,
+    ctx: dict,
 ):
     fig, axes = plt.subplots(2, 2, figsize=(17.0, 13.5))
     plt.subplots_adjust(wspace=0.25, hspace=0.32, left=0.06, right=0.97, top=0.89, bottom=0.06)
     fig.suptitle(
-        "SAT 3D D6 — Tail-Fraction Thresholds & Pooled 2-Component GMM Decomposition",
+        "SAT 3D D6 — Tail-Fraction Thresholds & Two-Component Shape Summary (descriptive)",
         fontsize=14,
         fontweight="bold",
         y=0.965,
@@ -1075,9 +1702,10 @@ def render_fig4(
     fig.text(
         0.5,
         0.933,
-        f"N = {len(df)} PASS nucleated cells across 17 z-stacks | Bars = pooled % with 95% cluster-bootstrap CIs; markers = individual stack replicates",
+        f"N = {len(df)} PASS nucleated cells across {ctx['n_stacks']} z-stacks | Bars = pooled % with 95% cluster-bootstrap CIs "
+        f"(descriptive); markers = individual stacks (fields, not gel replicates)\nCondition p-values: {ctx['scope']}",
         ha="center",
-        fontsize=9.5,
+        fontsize=9.0,
         color="#444444",
     )
 
@@ -1093,7 +1721,7 @@ def render_fig4(
         tail_stk,
         fixed_rules,
         "A. Tail Fraction Beyond Fixed Morphological Thresholds",
-        "Biologically anchored protrusive thresholds | Stack-replicate markers overlaid",
+        "Fixed thresholds (not calibrated to an external reference) | per-stack markers overlaid",
     )
 
     # Panel B: mu_E +/- 1.5 SD_E thresholds
@@ -1111,7 +1739,7 @@ def render_fig4(
         tail_stk,
         sd_rules,
         "B. Tail Fraction Beyond Elastic Reference (mu_E ± 1.5 SD_E)",
-        "Pfannenstill et al. (p. 7) small-N tail anchor calibrated to Elastic (E) baseline",
+        "Thresholds set from the Elastic (E) cells of this dataset (mean ± 1.5 SD); descriptive",
     )
 
     # Panel C: Pooled 2-component GMM scatter (unclipped!)
@@ -1167,11 +1795,12 @@ def render_fig4(
     ax_c.set_ylim(0.90, float(df["aspect_ratio_xy"].max()) * 1.07)
     ax_c.set_xlabel("2D Circularity (Max Z-Slice)", fontsize=9.5)
     ax_c.set_ylabel("2D XY Aspect Ratio (Unclipped)", fontsize=9.5)
-    ax_c.set_title("C. Pooled 2-Component GMM (Solidity, Circularity, log AR_xy)", fontsize=11, fontweight="bold", loc="left", pad=16)
+    ax_c.set_title("C. Two-Component GMM Summary (Solidity, Circularity, log AR_xy)", fontsize=11, fontweight="bold", loc="left", pad=16)
     ax_c.text(
         0.0,
         1.02,
-        f"N = {len(df)} cells | ΔBIC(1→2) = {gmm_info['delta_bic_1_to_2']:.1f} | 1-SD (solid) & 2-SD (dashed) contours",
+        f"N = {len(df)} cells | BIC-selected K = {gmm_info['bic_selected_k']} (ΔBIC 1→2 = {gmm_info['delta_bic_1_to_2']:.1f}, "
+        f"2→3 = {gmm_info['delta_bic_2_to_3']:.1f}) | two-component summary, not evidence of discrete states",
         transform=ax_c.transAxes,
         fontsize=8.2,
         color="#555555",
@@ -1182,10 +1811,10 @@ def render_fig4(
     ax_d = axes[1, 1]
     _style_axis(ax_d)
     p_stk_kw = float(gmm_cond["p_stack_kw"].iloc[0])
-    vh_m2 = me_df[(me_df["outcome"] == "p_protrusive") & (me_df["model"] == "adj_true_density_z") & (me_df["term"] == "cond_VH")]
-    vh_m3 = me_df[(me_df["outcome"] == "p_protrusive") & (me_df["model"] == "adj_density_touch_z") & (me_df["term"] == "cond_VH")]
-    p_m2 = float(vh_m2["p_t_conserv"].iloc[0]) if not vh_m2.empty else np.nan
-    p_m3 = float(vh_m3["p_t_conserv"].iloc[0]) if not vh_m3.empty else np.nan
+    p_f = float(gmm_cond["p_unit_ols_F"].iloc[0])
+    vh_row = gmm_cond[gmm_cond["condition"] == "VH"]
+    p_vh_holm = float(vh_row["p_unit_ols_vs_E_holm"].iloc[0]) if not vh_row.empty else np.nan
+    small_n = float(np.percentile(gmm_stk["n_cells"], 20))
 
     for i, cond in enumerate(CONDS):
         color = PALETTE[cond]
@@ -1207,8 +1836,8 @@ def render_fig4(
         )
 
         s_sub = gmm_stk[gmm_stk["condition"] == cond].sort_values("stack")
-        offsets = np.linspace(-0.14, 0.14, len(s_sub)) if len(s_sub) > 1 else [0.0]
-        for m_i, ((_, sr), off) in enumerate(zip(s_sub.iterrows(), offsets)):
+        offsets = np.linspace(-0.14, 0.14, len(s_sub)) if len(s_sub) > 1 else [0.0] * len(s_sub)
+        for m_i, ((_, sr), off) in enumerate(zip(s_sub.iterrows(), offsets, strict=True)):
             sx = i + off
             sy = float(sr["w_protrusive"])
             ax_d.errorbar(
@@ -1232,9 +1861,9 @@ def render_fig4(
                 linewidths=1.1,
                 zorder=5,
             )
-            if sr["stack"] in ("ER-3", "E-4"):
+            if float(sr["n_cells"]) <= small_n:
                 lbl = f"{sr['stack']} (n={int(sr['n_cells'])})"
-                xy_off = (+26, -12) if sr["stack"] == "ER-3" else (+28, +14)
+                xy_off = (+26, -12) if m_i % 2 else (+28, +14)
                 ax_d.annotate(
                     lbl,
                     xy=(sx, sy),
@@ -1256,12 +1885,13 @@ def render_fig4(
         fontsize=9.2,
         fontweight="bold",
     )
-    ax_d.set_ylabel("Protrusive State Proportion (w_protrusive)", fontsize=9.5)
+    ax_d.set_ylabel("Protrusive-component weight (w_protrusive)", fontsize=9.5)
     ax_d.set_title("D. GMM Protrusive Mixing Proportion by Condition & Stack", fontsize=11, fontweight="bold", loc="left", pad=16)
     ax_d.text(
         0.0,
         1.02,
-        f"KW p(stacks) = {_fmt_p(p_stk_kw)}  |  VH vs E p_t(12): M2(dens)={_fmt_p(p_m2)}, M3(+touch)={_fmt_p(p_m3)}",
+        f"{ctx['unit']}-mean OLS F p = {_fmt_p(p_f)}, KW p = {_fmt_p(p_stk_kw)}, VH vs E Holm p = {_fmt_p(p_vh_holm)} "
+        f"({short_scope(ctx['scope'])}) | labelled: smallest-n stacks",
         transform=ax_d.transAxes,
         fontsize=8.2,
         color="#555555",
@@ -1280,11 +1910,15 @@ def render_fig5(
     iso_touch_df: pd.DataFrame,
     me_iso_df: pd.DataFrame,
     out_base: Path,
+    ctx: dict,
 ):
+    t_df = int(me_df["df_conserv"].iloc[0])
+    iso_touch_df = iso_touch_df[iso_touch_df["contact_def"] == "nucleated_neighbour"]
+    ols_iso = ctx["ols_iso"]
     fig, axes = plt.subplots(2, 2, figsize=(17.5, 14.0))
     plt.subplots_adjust(wspace=0.28, hspace=0.34, left=0.11, right=0.97, top=0.89, bottom=0.06)
     fig.suptitle(
-        "SAT 3D D6 — Density/Contact Confounding, Isolated Single Cells & Audited Mixed-Effects Models",
+        "SAT 3D D6 — Density/Contact Covariates, Isolated Cells & Mixed-Effects Sensitivity Models",
         fontsize=14,
         fontweight="bold",
         y=0.965,
@@ -1292,9 +1926,10 @@ def render_fig5(
     fig.text(
         0.5,
         0.933,
-        "Audited models: M2 = edge-corrected 3D density + z_um; M3 = M2 + 6-connected mask contact (n_touch) + (1 | stack); conservative t(df=12) CIs",
+        f"M2 = edge-corrected 3D density + height ({ctx['depth_source']}); M3 = M2 + contact with nucleated cell masks "
+        f"(post-treatment, sensitivity only) + (1 | {ctx['unit']}); t(df={t_df}) CIs\nCondition p-values/CIs: {ctx['scope']}",
         ha="center",
-        fontsize=9.5,
+        fontsize=9.0,
         color="#444444",
     )
 
@@ -1360,7 +1995,7 @@ def render_fig5(
     ax_a.text(
         0.0,
         1.02,
-        f"17 z-stacks | Pearson r = {r_stk:+.3f} (p = {_fmt_p(p_stk)}) | Marker size ~ cell count",
+        f"{len(stack_diag)} z-stacks | Pearson r = {r_stk:+.3f} (p = {_fmt_p(p_stk)}, across stacks, descriptive) | Marker size ~ cell count",
         transform=ax_a.transAxes,
         fontsize=8.2,
         color="#555555",
@@ -1414,15 +2049,14 @@ def render_fig5(
                 color="#333333",
             )
 
-        if cond in ("VM", "VH"):
-            p_iso_c = float(
-                me_iso_df[(me_iso_df["outcome"] == "p_protrusive") & (me_iso_df["model"] == "unadjusted") & (me_iso_df["term"] == f"cond_{cond}")]["p_t_conserv"].iloc[0]
-            )
-            iso_hi = float(iso_r["w_cluster_boot_hi"])
+        if cond != REF:
+            sel = ols_iso[(ols_iso["outcome"] == "p_protrusive") & (ols_iso["condition"] == cond)]
+            p_iso_c = float(sel["p_holm"].iloc[0]) if not sel.empty else np.nan
+            iso_hi = float(iso_r["w_cluster_boot_hi"]) if np.isfinite(iso_r["w_cluster_boot_hi"]) else float(iso_r["w_protrusive"])
             ax_b.text(
                 i - 0.18,
                 iso_hi + 0.075,
-                f"p_t={_fmt_p(p_iso_c)}",
+                f"p_Holm={_fmt_p(p_iso_c)}",
                 ha="center",
                 va="bottom",
                 fontsize=7.4,
@@ -1436,20 +2070,22 @@ def render_fig5(
     ax_b.set_ylim(0.0, 0.98)
     ax_b.set_xticks(x_centers)
     ax_b.set_xticklabels(CONDS, fontsize=9.5, fontweight="bold")
-    ax_b.set_ylabel("Protrusive State Proportion (w_protrusive)", fontsize=9.5)
+    ax_b.set_ylabel("Protrusive-component weight (w_protrusive)", fontsize=9.5)
     ax_b.set_title("B. Isolated Single Cells vs. Mask-Touching Cells", fontsize=11, fontweight="bold", loc="left", pad=16)
     ax_b.text(
         0.0,
         1.02,
-        "95% cluster-bootstrap CIs | Isolated ER matches E (0.16 vs 0.14); isolated VM/VH >2.3x E",
+        f"Isolated = no nucleated-mask contact | cluster-boot CIs | p: {ctx['unit']}-mean OLS vs E, Holm (descriptive)",
         transform=ax_b.transAxes,
         fontsize=8.1,
         color="#555555",
         va="bottom",
     )
     leg_b = [
-        Patch(facecolor="#555555", edgecolor="#555555", alpha=0.82, label="Isolated (0 touching masks, n=188)"),
-        Patch(facecolor="white", edgecolor="#555555", linewidth=1.3, hatch="///", label="Touching >=1 neighbor mask (n=425)"),
+        Patch(facecolor="#555555", edgecolor="#555555", alpha=0.82,
+              label=f"Isolated (0 nucleated neighbours, n={int(iso_touch_df.loc[iso_touch_df['touches_cell'] == 0, 'n_cells'].sum())})"),
+        Patch(facecolor="white", edgecolor="#555555", linewidth=1.3, hatch="///",
+              label=f"Touching >=1 nucleated neighbour (n={int(iso_touch_df.loc[iso_touch_df['touches_cell'] == 1, 'n_cells'].sum())})"),
     ]
     ax_b.legend(handles=leg_b, frameon=False, fontsize=8.0, loc="upper left")
 
@@ -1507,7 +2143,7 @@ def render_fig5(
                 ax_c.text(
                     tx_x,
                     cur_y - 0.23,
-                    f"p_t={_fmt_p(float(m3_row['p_t_conserv']))}",
+                    f"p_t={_fmt_p(float(m3_row['p_t_conserv']))} (Holm {_fmt_p(float(m3_row['p_t_holm']))})",
                     fontsize=7.3,
                     color=PALETTE[cond],
                     va="center",
@@ -1525,12 +2161,12 @@ def render_fig5(
     ax_c.set_yticks(y_pos)
     ax_c.set_yticklabels(y_lbls, fontsize=8.0)
     ax_c.set_xlim(-1.95, 1.95)
-    ax_c.set_xlabel("Standardized Contrast vs. E (Δ / SD_E, conservative t(12) 95% CI)", fontsize=9.5)
-    ax_c.set_title("C. Condition Effects Across Unadjusted, M2 (Density) & M3 (+ Contact)", fontsize=11, fontweight="bold", loc="left", pad=16)
+    ax_c.set_xlabel(f"Standardized Contrast vs. E (Δ / SD_E, t({t_df}) 95% CI; {short_scope(ctx['scope'])})", fontsize=9.5)
+    ax_c.set_title("C. Condition Contrasts: Unadjusted, M2 (Density) & M3 (+ Contact, sensitivity)", fontsize=11, fontweight="bold", loc="left", pad=16)
     ax_c.text(
         0.0,
         1.02,
-        "Square = unadjusted; triangle = M2 (edge-corr density + z); filled circle = M3 (+ mask contact)",
+        "Square = unadjusted; triangle = M2 (edge-corr density + height); filled circle = M3 (+ nucleated-mask contact, mediator)",
         transform=ax_c.transAxes,
         fontsize=8.1,
         color="#555555",
@@ -1538,8 +2174,8 @@ def render_fig5(
     )
     leg_c = [
         Line2D([0], [0], marker="s", color="#555555", lw=1.0, markerfacecolor="white", label="Unadjusted", markersize=6.2),
-        Line2D([0], [0], marker="^", color="#555555", lw=1.3, markerfacecolor="white", label="M2: Edge-corr density + Z", markersize=6.5),
-        Line2D([0], [0], marker="o", color="#555555", lw=1.7, markerfacecolor="#555555", label="M3: M2 + mask contact", markersize=6.5),
+        Line2D([0], [0], marker="^", color="#555555", lw=1.3, markerfacecolor="white", label="M2: Edge-corr density + height", markersize=6.5),
+        Line2D([0], [0], marker="o", color="#555555", lw=1.7, markerfacecolor="#555555", label="M3: M2 + mask contact (sensitivity)", markersize=6.5),
     ]
     ax_c.legend(handles=leg_c, frameon=False, fontsize=7.9, loc="upper right")
 
@@ -1563,7 +2199,7 @@ def render_fig5(
         sd_all = float(df[m_col].std(ddof=1))
         t_row = me_df[(me_df["outcome"] == m_col) & (me_df["model"] == "adj_density_touch_z") & (me_df["term"] == "n_touch_z")].iloc[0]
         d_row = me_df[(me_df["outcome"] == m_col) & (me_df["model"] == "adj_density_touch_z") & (me_df["term"] == "true_local_dens_z")].iloc[0]
-        z_row = me_df[(me_df["outcome"] == m_col) & (me_df["model"] == "adj_density_touch_z") & (me_df["term"] == "z_um_z")].iloc[0]
+        z_row = me_df[(me_df["outcome"] == m_col) & (me_df["model"] == "adj_density_touch_z") & (me_df["term"] == "z_depth_z")].iloc[0]
         u_icc = float(me_df[(me_df["outcome"] == m_col) & (me_df["model"] == "unadjusted")].iloc[0]["icc"])
         a_icc = float(t_row["icc"])
 
@@ -1592,21 +2228,21 @@ def render_fig5(
     ax_d.set_yticks(ys)
     ax_d.set_yticklabels([m[1] for m in cov_metrics], fontsize=9.0, fontweight="bold")
     ax_d.set_xlim(-0.72, 0.72)
-    ax_d.set_xlabel("Standardized Effect in M3 (β / SD_outcome per +1 SD, t(12) 95% CI)", fontsize=9.5)
-    ax_d.set_title("D. Mask Contact vs. Ambient Density & Z-Depth Effects (M3)", fontsize=11, fontweight="bold", loc="left", pad=16)
+    ax_d.set_xlabel(f"Standardized Effect in M3 (β / SD_outcome per +1 SD, t({t_df}) 95% CI)", fontsize=9.5)
+    ax_d.set_title("D. Mask Contact vs. Ambient Density & Height Associations (M3)", fontsize=11, fontweight="bold", loc="left", pad=16)
     ax_d.text(
         0.0,
         1.02,
-        "Direct 3D mask contact dominates ambient 75 um density; right labels show ICC (unadj → M3)",
+        "Associations only: contact is post-treatment and shares segmentation geometry with shape; right labels: ICC (unadj → M3)",
         transform=ax_d.transAxes,
         fontsize=8.1,
         color="#555555",
         va="bottom",
     )
     leg_d = [
-        Line2D([0], [0], marker="D", color="#6A1B4D", lw=1.7, markerfacecolor="#6A1B4D", label="Touching neighbor masks (n_touch)", markersize=6.5),
+        Line2D([0], [0], marker="D", color="#6A1B4D", lw=1.7, markerfacecolor="#6A1B4D", label="Touching nucleated cell masks (n_touch)", markersize=6.5),
         Line2D([0], [0], marker="o", color="#1B4965", lw=1.7, markerfacecolor="#1B4965", label="Ambient density (75 um, edge-corr)", markersize=6.5),
-        Line2D([0], [0], marker="^", color="#CA6702", lw=1.7, markerfacecolor="#CA6702", label="Z-depth (z_um)", markersize=6.5),
+        Line2D([0], [0], marker="^", color="#CA6702", lw=1.7, markerfacecolor="#CA6702", label=f"Height ({ctx['depth_source']})", markersize=6.5),
     ]
     ax_d.legend(handles=leg_d, frameon=False, fontsize=8.0, loc="lower left")
 
@@ -1619,21 +2255,24 @@ def render_fig6(
     w1_df: pd.DataFrame,
     q_df: pd.DataFrame,
     out_base: Path,
+    ctx: dict,
 ):
     fig, axes = plt.subplots(2, 3, figsize=(18.0, 12.2))
-    plt.subplots_adjust(wspace=0.28, hspace=0.36, left=0.06, right=0.97, top=0.89, bottom=0.07)
+    plt.subplots_adjust(wspace=0.28, hspace=0.36, left=0.06, right=0.97, top=0.87, bottom=0.07)
     fig.suptitle(
         "SAT 3D D6 — Distribution Distances (Wasserstein) & Quantile-Shift Curves vs. Elastic (E)",
         fontsize=14,
         fontweight="bold",
-        y=0.965,
+        y=0.975,
     )
     fig.text(
         0.5,
-        0.933,
-        "Quantile shifts Δq = q(Condition) - q(E) across q10–q90 (95% cell-bootstrap CIs) & standardized Earth Mover's distances W1 / SD_E",
+        0.950,
+        "Quantile shifts Δq = q(Condition) - q(E), q10–q90 (95% stack-cluster bootstrap CIs, descriptive) & standardized W1 / SD_E; "
+        f"p = {ctx['unit']}-label permutation, Holm across {len(w1_df)} W1 tests\nCondition p-values: {ctx['scope']}",
         ha="center",
-        fontsize=9.5,
+        va="top",
+        fontsize=9.0,
         color="#444444",
     )
 
@@ -1653,8 +2292,8 @@ def render_fig6(
             sc = sub_m[sub_m["condition"] == cond].sort_values("quantile")
             xs = sc["quantile"].to_numpy(dtype=float) + x_offs[cond]
             ys = sc["delta_q"].to_numpy(dtype=float)
-            yerr_lo = np.maximum(0.0, ys - sc["cell_boot_lo"].to_numpy(dtype=float))
-            yerr_hi = np.maximum(0.0, sc["cell_boot_hi"].to_numpy(dtype=float) - ys)
+            yerr_lo = np.maximum(0.0, ys - sc["cluster_boot_lo"].to_numpy(dtype=float))
+            yerr_hi = np.maximum(0.0, sc["cluster_boot_hi"].to_numpy(dtype=float) - ys)
             ax.errorbar(
                 xs,
                 ys,
@@ -1673,12 +2312,12 @@ def render_fig6(
         ax.set_xlabel("Distribution Quantile", fontsize=9.2)
         ax.set_ylabel(ylab, fontsize=9.5)
         ax.set_title(title, fontsize=11, fontweight="bold", loc="left", pad=16)
-        w1_vh = float(w1_df[(w1_df["metric"] == metric) & (w1_df["cond_a"] == "E") & (w1_df["cond_b"] == "VH")]["w1"].iloc[0])
-        p_vh = float(w1_df[(w1_df["metric"] == metric) & (w1_df["cond_a"] == "E") & (w1_df["cond_b"] == "VH")]["p_perm"].iloc[0])
+        vh = w1_df[(w1_df["metric"] == metric) & (w1_df["cond_a"] == "E") & (w1_df["cond_b"] == "VH")].iloc[0]
         ax.text(
             0.0,
             1.02,
-            f"W1(VH vs E) = {w1_vh:.3f} (perm p = {_fmt_p(p_vh)})",
+            f"W1(VH vs E) = {float(vh['w1']):.3f}; {ctx['unit']}-perm p = {_fmt_p(float(vh['p_perm']))} "
+            f"(min attainable {_fmt_p(float(vh['p_perm_min_attainable']))}), Holm = {_fmt_p(float(vh['p_holm_all']))}",
             transform=ax.transAxes,
             fontsize=8.2,
             color="#555555",
@@ -1710,7 +2349,7 @@ def render_fig6(
             x = g_centers[m_i] + c_offs[c_i]
             ax_e.bar(x, w_s, width=0.16, color=color, alpha=0.75, edgecolor=color, lw=0.8, zorder=2, label=cond if m_i == 0 else None)
             ax_e.errorbar([x], [w_s], yerr=[[max(0.0, w_s - lo_s)], [max(0.0, hi_s - w_s)]], fmt="none", ecolor="#222222", elinewidth=1.1, capsize=2, zorder=4)
-            stars = _p_stars(float(row["p_perm"]))
+            stars = _p_stars(float(row["p_holm_all"]))
             if stars:
                 ax_e.text(x, hi_s + 0.04, stars, ha="center", va="bottom", fontsize=7.5, color="#111111", fontweight="bold")
 
@@ -1719,7 +2358,8 @@ def render_fig6(
     ax_e.set_ylabel("Standardized Wasserstein (W1 / SD_E)", fontsize=9.5)
     ax_e.set_ylim(0, float(w1_df[w1_df["vs_E"] & w1_df["metric"].isin([m[0] for m in w_metrics])]["w1_std"].max()) * 1.32)
     ax_e.set_title("E. Earth Mover's Distance vs. Elastic (E)", fontsize=11, fontweight="bold", loc="left", pad=16)
-    ax_e.text(0.0, 1.02, "95% cell-bootstrap CIs; * p<0.05, ** p<0.01, *** p<0.001 (perm)", transform=ax_e.transAxes, fontsize=8.0, color="#555555", va="bottom")
+    ax_e.text(0.0, 1.02, f"cell-bootstrap CIs (descriptive); stars: Holm {ctx['unit']}-perm p <0.05/0.01/0.001",
+              transform=ax_e.transAxes, fontsize=7.8, color="#555555", va="bottom")
     ax_e.legend(frameon=False, fontsize=8.2, ncol=4, loc="upper left")
 
     # Panel F: 5x5 Pairwise Wasserstein distance heatmap for circularity_2d
@@ -1756,126 +2396,377 @@ def render_fig6(
 # Summary markdown report
 # ---------------------------------------------------------------------------
 
-def write_report(
-    out_dir: Path,
-    df: pd.DataFrame,
-    tail_cond: pd.DataFrame,
-    gmm_info: dict,
-    gmm_cond: pd.DataFrame,
-    me_df: pd.DataFrame,
-    log_df: pd.DataFrame,
-    me_iso_df: pd.DataFrame,
-    iso_touch_df: pd.DataFrame,
-    w1_df: pd.DataFrame,
-    q_df: pd.DataFrame,
-    stack_diag: pd.DataFrame,
-):
-    lines = [
-        "# SAT 3D D6 — Tail, Mixture, Density/Contact-Adjusted & Distribution-Distance Morphology Report",
+def _range_str(vals: pd.Series, fmt: str = "{:.2f}") -> str:
+    v = pd.to_numeric(vals, errors="coerce").dropna()
+    if v.empty:
+        return "not recorded"
+    lo, hi = float(v.min()), float(v.max())
+    return fmt.format(lo) if abs(hi - lo) < 1e-9 else f"{fmt.format(lo)}–{fmt.format(hi)}"
+
+
+def _stack_list(stacks: Sequence[str]) -> str:
+    return ", ".join(sorted(stacks, key=lambda s: int(s.rsplit("-", 1)[1])))
+
+
+def _ols_line(ols_df: pd.DataFrame, outcome: str, fmt: str = "{:+.3f}") -> str:
+    sub = ols_df[ols_df["outcome"] == outcome]
+    if sub.empty:
+        return f"- **{outcome}**: not estimable"
+    parts = [
+        f"{r['condition']}: {fmt.format(r['coef'])} [{fmt.format(r['ci_lo'])}, {fmt.format(r['ci_hi'])}], "
+        f"p = {_fmt_p(r['p'])}, Holm = {_fmt_p(r['p_holm'])}"
+        for _, r in sub.iterrows()
+    ]
+    r0 = sub.iloc[0]
+    return (f"- **{outcome}** (E mean {r0['ref_mean']:.3f}; F p = {_fmt_p(r0['f_p'])}; KW on unit means p = "
+            f"{_fmt_p(r0['kw_p_unit_means'])}; df = {int(r0['df_resid'])}): " + " | ".join(parts))
+
+
+def _gel_bounds_section(gb: pd.DataFrame) -> list[str]:
+    """Report section 5b from gel_assignment_bounds() output (one block per gel-mean weighting)."""
+    if "weighting" not in gb.columns:
+        gb = gb.assign(weighting="cells_pooled")
+    r0 = gb.iloc[0]
+    k, n_a, n_tot, dfr = int(r0["gels_per_condition"]), int(r0["n_assignments"]), int(r0["n_assignments_total"]), int(r0["df_resid"])
+    has_cand = "candidate_p" in gb.columns and gb["candidate_p"].notna().any()
+    w_text = {"cells_pooled": "gel mean = mean over the gel's pooled cells (what a recorded --gel-map would give)",
+              "fields_equal": "gel mean = mean of its field means (every field weighted equally)"}
+    lines = ["", f"## 5b. Gel-level bounds ({k} gels per condition, field-to-gel membership unknown)", "",
+             f"Each condition's fields are split into {k} gels in every possible way ({n_tot} assignments"
+             + (f", {n_a} sampled" if bool(r0["sampled"]) else "") + "). For each assignment the gel means are fitted by "
+             f"OLS on condition (residual df = {dfr}), with Holm across the {gb['condition'].nunique()} contrasts of each "
+             "outcome. Fields hold different numbers of cells, so the gel mean is computed two ways. Each entry gives the "
+             "median estimate, the range of p over assignments and the share of assignments with Holm p < 0.05"
+             + ("; `cand` is the hypothesised split in `--candidate-gel-map` (unconfirmed)" if has_cand else "") + "."]
+    for w in list(dict.fromkeys(gb["weighting"])):
+        g = gb[gb["weighting"] == w]
+        lines += ["", f"**{w}** — {w_text.get(w, w)}", ""]
+        for o in list(dict.fromkeys(g["outcome"])):
+            parts = []
+            for _, r in g[g["outcome"] == o].iterrows():
+                s = (f"{r['condition']} {r['coef_median']:+.4f} (p {_fmt_p(r['p_min'])}–{_fmt_p(r['p_max'])}, "
+                     f"Holm<0.05 in {100 * r['frac_holm_lt_05']:.0f}%")
+                if has_cand and pd.notna(r.get("candidate_p")):
+                    s += f"; cand p {_fmt_p(r['candidate_p'])}, Holm {_fmt_p(r['candidate_p_holm'])}"
+                parts.append(s + ")")
+            lines.append(f"- **{o}**: " + " | ".join(parts))
+    vh = gb[gb["condition"] == "VH"].groupby("outcome", sort=False)["frac_holm_lt_05"]
+    lo, hi = vh.min(), vh.max()
+    robust = [o for o in lo.index if lo[o] >= 0.95]
+    fragile = [o for o in lo.index if lo[o] < 0.95 and hi[o] > 0]
+    oth = gb[gb["condition"] != "VH"].groupby(["condition", "outcome"], sort=False)["frac_holm_lt_05"]
+    olo, ohi = oth.min(), oth.max()
+    o_rob = [f"{c} {o}" for (c, o) in olo.index if olo[(c, o)] >= 0.95]
+    o_dep = [f"{c} {o} ({100 * olo[(c, o)]:.0f}–{100 * ohi[(c, o)]:.0f}%)" for (c, o) in olo.index
+             if olo[(c, o)] < 0.95 and ohi[(c, o)] >= 0.25]
+    lines += ["", f"- **VH vs E** holds (Holm < 0.05) under ≥ 95% of assignments with both weightings for: "
+              f"{', '.join(robust) or 'none'}. It depends on the assignment and the weighting for: "
+              + (", ".join(f"{o} ({100 * lo[o]:.0f}–{100 * hi[o]:.0f}%)" for o in fragile) or "none")
+              + ". The remaining VH contrasts fail under every assignment.",
+              f"- **Other contrasts vs E** hold under ≥ 95% of assignments with both weightings for: {', '.join(o_rob) or 'none'}; "
+              f"they depend on the assignment for: {', '.join(o_dep) or 'none'}. All others pass Holm in < 25% of "
+              "assignments.",
+              "- A record of which field came from which gel would replace these bounds with one answer."]
+    return lines
+
+
+def write_report(out_dir: Path, R: dict) -> str:
+    """Write morphology_advanced_report.md from computed results only (no hard-coded numbers)."""
+    df, scope, unit = R["df"], R["scope"], R["unit"]
+    fov, zcut = R["fov"], R["zcut"]
+    gmm_info, gmm_cond = R["gmm_info"], R["gmm_cond"]
+    ols_df, ols_iso, me_df, me_iso = R["ols"], R["ols_iso"], R["me"], R["me_iso"]
+    log_df, iso_touch, w1_df, tail_cond = R["log"], R["iso_touch"], R["w1"], R["tail_cond"]
+    n_gels = R["n_gels"]
+    stacks_by_cond = {c: sorted(df.loc[df["condition"] == c, "stack"].unique()) for c in CONDS}
+    lines = ["# SAT 3D D6 — Morphology Report: Tail Fractions, Shape-Mixture Summary, Density/Contact Models & Distribution Distances", ""]
+
+    latent = R.get("latent_gels")
+    gel_bounds = R.get("gel_bounds")
+    if scope_is_descriptive(scope) and latent and latent >= 2:
+        lines += [
+            f"> **WARNING — unit of replication.** Each condition had {latent} gels, but which field came from which gel is "
+            f"not recorded. The {df['stack'].nunique()} stacks are fields within those gels and are analysed as if they were "
+            f"independent, so every condition p-value and CI in sections 1–7 and the CSVs is **{scope}**. Fields of one gel "
+            "share that gel's deviation. Section 5b gives the gel-level analysis: "
+            "the gel-mean model refitted under every possible field-to-gel assignment. Treat a contrast as supported only "
+            "if it holds across those assignments.",
+            "",
+        ]
+    elif scope_is_descriptive(scope):
+        lines += [
+            "> **WARNING — unit of replication.** Gels per condition: "
+            + ", ".join(f"{c} = {n_gels.get(c, 0)}" for c in CONDS)
+            + f". The stacks are fields within a gel, so gel-to-gel variation cannot be separated from condition. Every "
+            f"condition p-value and CI in this report and its CSVs is **{scope}**: it describes differences between the "
+            "imaged fields of these particular gels, not properties of the hydrogel formulations.",
+            "",
+        ]
+    lines += [f"> **Axial calibration.** {Z_CALIBRATION_NOTE}", ""]
+    lines += [
+        f"Analyzed **N = {len(df)} PASS nucleated cells** across **{df['stack'].nunique()} z-stacks** ("
+        + "; ".join(f"{c}: {_stack_list(stacks_by_cond[c])}" for c in CONDS if stacks_by_cond[c]) + ").",
+        f"Primary condition model: OLS on {unit} means (one row per {unit}; residual df = n_{unit}s − n_conditions). "
+        "Cell-level MixedLM, GEE and bootstrap CIs are secondary/descriptive.",
         "",
-        f"Analyzed **N = {len(df)} PASS nucleated cells** across **17 z-stacks** (`E-1..5`, `ER-1..3`, `VL-1..3`, `VM-1..3`, `VH-1..3`).",
-        "",
-        "## 1. Tail Fractions Beyond Biologically Anchored & Elastic (mu_E ± 1.5 SD_E) Thresholds",
+        "## 0. Acquisition and sampling differences between conditions",
         "",
     ]
-    for rule_name in [
-        "solidity_3d_lt_fixed",
-        "circularity_2d_lt_fixed",
-        "aspect_ratio_xy_gt_fixed",
-        "solidity_3d_lt_15sdE",
-        "circularity_2d_lt_15sdE",
-        "aspect_ratio_xy_gt_15sdE",
-    ]:
+    for c in CONDS:
+        f = fov[fov["condition"] == c]
+        if f.empty:
+            continue
+        lines.append(
+            f"- **{c}**: 405 nm laser {_range_str(f['nuc_laser_pct'])}%, HyD (nuclear) master gain {_range_str(f['hyd_gain_master'], '{:.1f}')}, "
+            f"561 nm laser {_range_str(f['act_laser_pct'])}%, stack depth {_range_str(f['fov_depth_um'], '{:.1f}')} µm "
+            f"(mean {f['fov_depth_um'].mean():.1f})"
+        )
+    lines += [
+        "- The actin detector (PMT) gain is not recorded per sequence, so a constant 561 nm laser % does not establish identical actin "
+        "acquisition. The nuclear channel feeds both the cell segmentation (act+nuc input) and the `n_nuclei >= 1` inclusion filter, "
+        "so nuclear-channel acquisition differences between conditions can change which cells are analyzed.",
+        "",
+        "**Z-end truncation** (eligible = nucleated cells that would be PASS but for `z_end_cut`):",
+        "",
+    ]
+    for c in CONDS:
+        z = zcut[zcut["condition"] == c]
+        if z.empty:
+            continue
+        ne, nc = int(z["n_eligible"].sum()), int(z["n_z_end_cut"].sum())
+        side = ""
+        if {"n_z_cut_lo", "n_z_cut_hi"} <= set(z.columns):
+            side = f" (lowest-plane side {int(z['n_z_cut_lo'].sum())}, highest-plane side {int(z['n_z_cut_hi'].sum())})"
+        lines.append(f"- {c}: {nc}/{ne} excluded = {100 * nc / max(ne, 1):.1f}% (per stack {_range_str(100 * z['frac_z_end_cut'], '{:.0f}')}%){side}")
+
+    # ---- Z/XY
+    zx = R["zxy"]
+    lines += ["", "## 1. Z/XY of cells, their nuclei, and the cell-to-own-nucleus ratio", "",
+              f"{Z_CALIBRATION_NOTE} Only between-condition comparisons on the same grid are reported.", "",
+              "| Condition | Cell Z/XY median (n) | Nucleus Z/XY median (n) | Cell / own-nucleus Z/XY median (n pairs) |",
+              "| :--- | :---: | :---: | :---: |"]
+    for _, r in zx.iterrows():
+        lines.append(f"| {r['condition']} | {r['cell_zxy_median']:.3f} ({int(r['n_cells'])}) | {r['nuc_zxy_median']:.3f} ({int(r['n_nuclei'])}) | "
+                     f"{r['rel_median']:.3f} ({int(r['n_pairs'])}) |")
+    lines += ["", f"{unit.capitalize()}-mean OLS vs E ({short_scope(scope)}):"]
+    for o in ("z_to_xy_ratio", "nuc_z_to_xy_ratio", "z_to_xy_rel_nucleus", "z_to_xy_ratio_ml_weighted"):
+        lines.append(_ols_line(ols_df, o))
+    rel = ols_df[ols_df["outcome"] == "z_to_xy_rel_nucleus"]
+    if not rel.empty:
+        lines.append(
+            f"- A Z/XY shift that the nucleus shares (cell / own-nucleus ratio F p = {_fmt_p(float(rel['f_p'].iloc[0]))}) is "
+            "consistent with an axial scale common to cell and nucleus (optics, mounting, z calibration or a whole-cell change) "
+            "and is not by itself evidence of cell-specific axial spreading."
+        )
+    tw = R["trunc"]
+    lines += ["", "Containment (Miles–Lantuéjoul) weighting, w = 1/max((T − extent)/T, 0.05) in z (and x·y when bbox extents exist); "
+              "condition means of cells (descriptive):", ""]
+    for _, r in tw.iterrows():
+        lines.append(f"- {r['condition']} `{r['metric']}`: unweighted {r['mean_unweighted']:.3f} | z-weighted {r['mean_w_z']:.3f} | "
+                     f"z·xy-weighted {r['mean_w_zxy']:.3f}")
+
+    # ---- Tail fractions
+    lines += ["", "## 2. Tail fractions (descriptive; cluster-bootstrap CIs; Mann–Whitney on stack fractions, Holm within rule)", ""]
+    for rule_name in ["solidity_3d_lt_fixed", "circularity_2d_lt_fixed", "aspect_ratio_xy_gt_fixed", "sphericity_3d_lt_fixed",
+                      "solidity_3d_lt_15sdE", "circularity_2d_lt_15sdE", "aspect_ratio_xy_gt_15sdE", "sphericity_3d_lt_15sdE",
+                      "solidity_rel_lt_15sdE", "sphericity_rel_lt_15sdE"]:
         sub = tail_cond[tail_cond["rule"] == rule_name]
-        lbl = sub["label"].iloc[0]
-        p_stk = float(sub["p_stack"].iloc[0])
+        if sub.empty:
+            continue
         parts = [
-            f"{r['condition']}: {100*r['pooled_fraction']:.1f}% [{100*r['cluster_boot_lo']:.1f}–{100*r['cluster_boot_hi']:.1f}%]"
+            f"{r['condition']}: {100 * r['pooled_fraction']:.1f}% [{100 * r['cluster_boot_lo']:.1f}–{100 * r['cluster_boot_hi']:.1f}%]"
+            + ("" if r["condition"] == REF else f" (Holm p {_fmt_p(r['p_stack_vs_E_holm'])})")
             for _, r in sub.iterrows()
         ]
-        lines.append(f"- **{lbl}** (KW p_stack = {_fmt_p(p_stk)}): " + " | ".join(parts))
+        lines.append(f"- **{sub['label'].iloc[0]}** (KW on stack fractions p = {_fmt_p(float(sub['p_stack'].iloc[0]))}): " + " | ".join(parts))
+    lines += [
+        f"- Raw solidity and sphericity are capped by voxelization: a digitized sphere of each cell's equivalent diameter on its own grid "
+        f"reaches solidity {_range_str(df['solidity_ceiling'], '{:.3f}')} and sphericity {_range_str(df['sphericity_ceiling'], '{:.3f}')} "
+        f"(observed maxima {df['solidity_3d'].max():.3f} / {df['sphericity_3d'].max():.3f}). Fixed thresholds such as 0.70 therefore sit on a "
+        "compressed, size-dependent scale; `solidity_rel` / `sphericity_rel` (= value / ceiling) remove the size dependence of the cap.",
+        f"- Circularity (4-direction Crofton perimeter) is no longer clipped; {int((df['circularity_2d'] > 1).sum())} cells exceed 1 "
+        "(digitization error of small or pixel-aligned outlines).",
+    ]
 
-    lines.extend([
+    # ---- GMM
+    ic = gmm_info["ic_table"]
+    lines += ["", "## 3. Gaussian mixtures on standardized (solidity_3d, circularity_2d, log AR_xy)", "",
+              "| K | BIC | AIC | parameters |", "| :---: | :---: | :---: | :---: |"]
+    for k in sorted(int(key[1:]) for key in ic):
+        e = ic[f"k{k}"]
+        lines.append(f"| {k} | {e['bic']:.1f} | {e['aic']:.1f} | {e['n_params']} |")
+    lines += [
         "",
-        "## 2. Pooled 2-Component Gaussian Mixture Model (N = 613)",
-        "",
-        f"- Features: `(solidity_3d, circularity_2d, log(aspect_ratio_xy))`, standardized.",
-        f"- BIC comparison: K=1 `{gmm_info['ic_table']['k1']['bic']:.1f}` → K=2 `{gmm_info['ic_table']['k2']['bic']:.1f}` (ΔBIC = **{gmm_info['delta_bic_1_to_2']:.1f}**).",
-        f"- **Rounded state** (w = {gmm_info['components']['rounded']['global_weight']:.3f}): "
-        f"Sol = {gmm_info['components']['rounded']['hard_mean_solidity_3d']:.3f}, "
-        f"Circ = {gmm_info['components']['rounded']['hard_mean_circularity_2d']:.3f}, "
-        f"AR_xy = {gmm_info['components']['rounded']['hard_mean_aspect_ratio_xy']:.3f}.",
-        f"- **Protrusive/elongated state** (w = {gmm_info['components']['protrusive']['global_weight']:.3f}): "
-        f"Sol = {gmm_info['components']['protrusive']['hard_mean_solidity_3d']:.3f}, "
-        f"Circ = {gmm_info['components']['protrusive']['hard_mean_circularity_2d']:.3f}, "
-        f"AR_xy = {gmm_info['components']['protrusive']['hard_mean_aspect_ratio_xy']:.3f}.",
-        f"- **Shape PC1** (explains {100*gmm_info['shape_pc1_explained_var']:.1f}% variance across -Sol, -Circ, +logAR).",
-        "",
-    ])
+        f"- **BIC-selected K = {gmm_info['bic_selected_k']}** (AIC-selected K = {gmm_info['aic_selected_k']}); ΔBIC(1→2) = "
+        f"{gmm_info['delta_bic_1_to_2']:.1f}, ΔBIC(2→3) = {gmm_info['delta_bic_2_to_3']:.1f} (positive = more components preferred).",
+        "- The K = 2 split below is a **two-component summary, not evidence of discrete states**: bounded, skewed shape features also "
+        "raise the BIC of extra Gaussian components.",
+    ]
+    sr = gmm_info.get("sensitivity_solidity_rel")
+    if sr:
+        lines.append(
+            "- Sensitivity with size-adjusted solidity (`solidity_rel`): BIC "
+            + " / ".join(f"{sr['bic'][f'k{k}']:.1f}" for k in GMM_K_RANGE)
+            + f" for K = {GMM_K_RANGE[0]}–{GMM_K_RANGE[-1]}; BIC-selected K = {sr['bic_selected_k']}."
+        )
+    for name in ("rounded", "protrusive"):
+        cs = gmm_info["components"][name]
+        lines.append(f"- {name}: weight {cs['global_weight']:.3f}; hard-assigned means solidity {cs['hard_mean_solidity_3d']:.3f}, "
+                     f"circularity {cs['hard_mean_circularity_2d']:.3f}, AR_xy {cs['hard_mean_aspect_ratio_xy']:.3f}")
+    lines.append(f"- Shape PC1 explains {100 * gmm_info['shape_pc1_explained_var']:.1f}% of standardized (−Sol, −Circ, +logAR) variance.")
     for _, r in gmm_cond.iterrows():
+        tail = "" if r["condition"] == REF else f", {unit}-mean OLS vs E p = {_fmt_p(r['p_unit_ols_vs_E'])} (Holm {_fmt_p(r['p_unit_ols_vs_E_holm'])})"
         lines.append(
-            f"- **{r['condition']}** (n={int(r['n_cells'])}, {int(r['n_stacks'])} stacks): "
-            f"w_protrusive = **{r['pooled_w_protrusive']:.3f}** "
-            f"[95% cluster-boot {r['w_cluster_boot_lo']:.3f}–{r['w_cluster_boot_hi']:.3f}], "
-            f"stack mean = {r['stack_mean_w']:.3f} ± {r['stack_sd_w']:.3f}"
+            f"- {r['condition']} (n = {int(r['n_cells'])}, {int(r['n_stacks'])} stacks): mean P(protrusive) = {r['pooled_w_protrusive']:.3f} "
+            f"[cluster-boot {r['w_cluster_boot_lo']:.3f}–{r['w_cluster_boot_hi']:.3f}], stack mean {r['stack_mean_w']:.3f} ± {r['stack_sd_w']:.3f}{tail}"
         )
+    lines.append(f"- Across conditions: {unit}-mean OLS F p = {_fmt_p(float(gmm_cond['p_unit_ols_F'].iloc[0]))}, KW on stack weights "
+                 f"p = {_fmt_p(float(gmm_cond['p_stack_kw'].iloc[0]))} ({short_scope(scope)}).")
 
-    lines.extend([
-        "",
-        "## 3. Audited Density, Edge-Volume & 3D Mask-Contact Confounding (Conservative t(df=12) Inference)",
-        "",
-        "- **Edge-volume correction**: Raw 75 µm sphere counts clipped differently by stack thickness (`E` mean inside-FOV fraction = "
-        f"{df.loc[df['condition']=='E','fov_sph_vol_frac'].mean():.3f} vs `VH` = {df.loc[df['condition']=='VH','fov_sph_vol_frac'].mean():.3f}); "
-        "normalizing by exact inside-FOV sphere volume (`true_local_dens_mm3`) eliminates Z-thickness bias (`M2`).",
-        "- **Direct mask contact vs. ambient crowding**: Correlations with `p_protrusive` decay sharply with distance "
-        f"(`n_touching_masks`: r={df['n_touching_masks'].corr(df['p_protrusive']):+.3f}; "
-        f"`0–30 µm`: r={df['n_0_30'].corr(df['p_protrusive']):+.3f}; "
-        f"`30–75 µm`: r={df['n_30_75'].corr(df['p_protrusive']):+.3f}; "
-        f"`75–150 µm`: r={df['n_75_150'].corr(df['p_protrusive']):+.3f}).",
-        f"- **Acquisition lock**: 561 nm actin laser was locked at `{stack_diag['act_laser_pct'].min():.1f}%` (PMT 3) across all 17 stacks.",
-        "",
-        "### Full-Dataset MixedLM Contrasts (VH vs. E across Unadjusted → M2 → M3 → M4)",
-        "",
-    ])
-    for out in ["solidity_3d", "circularity_2d", "shape_pc1", "p_protrusive", "z_to_xy_ratio"]:
-        u = me_df[(me_df["outcome"] == out) & (me_df["model"] == "unadjusted") & (me_df["term"] == "cond_VH")].iloc[0]
-        m2 = me_df[(me_df["outcome"] == out) & (me_df["model"] == "adj_true_density_z") & (me_df["term"] == "cond_VH")].iloc[0]
-        m3 = me_df[(me_df["outcome"] == out) & (me_df["model"] == "adj_density_touch_z") & (me_df["term"] == "cond_VH")].iloc[0]
-        m4 = me_df[(me_df["outcome"] == out) & (me_df["model"] == "adj_density_touch_snr_z") & (me_df["term"] == "cond_VH")].iloc[0]
+    # ---- density & contact
+    dc = R["dens_check"]
+    lines += [
+        "", "## 4. Local density, edge correction and mask contact (associations)", "",
+        "- Edge correction: neighbour counts within 30/75/150 µm are divided by the exact volume of the ball (or shell) inside the "
+        "imaged box (analytic circle–rectangle slices integrated over z). Mean inside fraction of the 75 µm ball: "
+        + ", ".join(f"{c} {df.loc[df['condition'] == c, 'fov_sph_vol_frac'].mean():.3f}" for c in CONDS) + ".",
+        f"- Across stacks, mean edge-corrected 75 µm density vs stack depth: Spearman ρ = {dc['rho_corrected']:+.2f} (p = {_fmt_p(dc['p_corrected'])}); "
+        f"raw 75 µm count vs depth: ρ = {dc['rho_raw']:+.2f} (p = {_fmt_p(dc['p_raw'])}). A remaining correlation means the correction "
+        "does not remove all depth-related differences (or denser fields were imaged deeper).",
+        "- Correlation with P(protrusive) (cells): "
+        f"nucleated-neighbour contacts r = {df['n_touching_masks'].corr(df['p_protrusive']):+.3f}; any-mask contacts r = "
+        f"{df['n_touching_any'].corr(df['p_protrusive']):+.3f}; edge-corrected shell densities 0–30 µm r = "
+        f"{df['dens_0_30_mm3'].corr(df['p_protrusive']):+.3f}, 30–75 µm r = {df['dens_30_75_mm3'].corr(df['p_protrusive']):+.3f}, "
+        f"75–150 µm r = {df['dens_75_150_mm3'].corr(df['p_protrusive']):+.3f}.",
+        f"- {100 * (1 - df['n_touching_masks'].sum() / max(df['n_touching_any'].sum(), 1)):.1f}% of all mask contacts are with objects that "
+        "are not nucleated cells (fragments, split protrusions); contact now counts nucleated-cell neighbours only (`n_touching_masks`; "
+        "legacy all-label count in `n_touching_any`). Fraction of cells touching a nucleated cell: "
+        + ", ".join(f"{c} {df.loc[df['condition'] == c, 'touches_cell'].mean():.2f}" for c in CONDS) + ".",
+        f"- Contact correlates with solidity (r = {df['n_touching_masks'].corr(df['solidity_3d']):+.2f}) and differs by condition: it is a "
+        "post-treatment variable that shares segmentation geometry with shape. Models adjusting for it (M3) or for per-mask actin SNR (M4) "
+        "are sensitivity analyses for a mediator, not removal of a confounder.",
+    ]
+
+    # ---- primary OLS
+    lines += ["", f"## 5. Primary condition model: {unit}-mean OLS ({short_scope(scope)}; Holm across the {len(CONDS) - 1} contrasts of each outcome)", ""]
+    for o in [o for o in ["z_to_xy_ratio", "nuc_z_to_xy_ratio", "z_to_xy_rel_nucleus", "p_protrusive", "shape_pc1", "solidity_3d",
+                          "solidity_rel", "circularity_2d", "aspect_ratio_xy", "sphericity_rel", "eq_diam_um"]
+              if o in set(ols_df["outcome"])]:
+        lines.append(_ols_line(ols_df, o))
+    if gel_bounds is not None and not gel_bounds.empty:
+        lines += _gel_bounds_section(gel_bounds)
+
+    # ---- MixedLM
+    t_df = int(me_df["df_conserv"].iloc[0]) if not me_df.empty else 0
+    n_fits = me_df.groupby(["outcome", "model"]).ngroups
+    n_bound = int(me_df.groupby(["outcome", "model"])["boundary_re"].first().sum())
+    n_warn = int((me_df.groupby(["outcome", "model"])["n_fit_warnings"].first() > 0).sum())
+    lines += ["", f"## 6. Secondary: cell-level MixedLM with (1 | {unit}) — VH vs E, t(df = {t_df}), Holm across condition contrasts", "",
+              f"- {n_bound}/{n_fits} fits have a boundary random effect (variance < 1e-3 × residual or ICC < 0.01) and {n_warn}/{n_fits} "
+              "emitted fit warnings (recorded per fit in `mixed_effects_summary.csv`); with a boundary fit the standard errors are "
+              "effectively cell-level.",
+              "- Models: unadjusted; M2 = + edge-corrected density + height; M3 = M2 + nucleated-mask contact (sensitivity, mediator); "
+              "M4 = M3 + actin SNR (sensitivity).", ""]
+    for out in ["z_to_xy_ratio", "z_to_xy_rel_nucleus", "p_protrusive", "shape_pc1", "solidity_3d", "circularity_2d"]:
+        parts = []
+        for m_name, tag in [("unadjusted", "Unadj"), ("adj_true_density_z", "M2"), ("adj_density_touch_z", "M3"), ("adj_density_touch_snr_z", "M4")]:
+            row = me_df[(me_df["outcome"] == out) & (me_df["model"] == m_name) & (me_df["term"] == "cond_VH")]
+            if row.empty:
+                continue
+            r = row.iloc[0]
+            parts.append(f"{tag} {r['coef']:+.4f} (p_t {_fmt_p(r['p_t_conserv'])}, Holm {_fmt_p(r['p_t_holm'])}, ICC {r['icc']:.3f}"
+                         + (", boundary" if r["boundary_re"] else "") + ")")
+        if parts:
+            lines.append(f"- **{out}**: " + " | ".join(parts))
+
+    # ---- isolated
+    it = iso_touch[iso_touch["contact_def"] == "nucleated_neighbour"]
+    n_iso = int(it.loc[it["touches_cell"] == 0, "n_cells"].sum())
+    lines += ["", f"## 7. Isolated cells (no contact with a nucleated cell mask; n = {n_iso})", "",
+              "Selecting on contact conditions on a post-treatment variable that differs by condition and is linked to shape, so these "
+              "estimates can be biased in either direction; they are reported with their own stack counts.", ""]
+    for c in CONDS:
+        ir = it[(it["condition"] == c) & (it["touches_cell"] == 0)]
+        tr = it[(it["condition"] == c) & (it["touches_cell"] == 1)]
+        if ir.empty:
+            continue
+        ir, tr = ir.iloc[0], tr.iloc[0]
         lines.append(
-            f"- **{out}**: Unadj={u['coef']:+.4f} (p_t={_fmt_p(u['p_t_conserv'])}) | "
-            f"M2(edge-dens+Z)={m2['coef']:+.4f} (p_t={_fmt_p(m2['p_t_conserv'])}) | "
-            f"M3(+n_touch)={m3['coef']:+.4f} (p_t={_fmt_p(m3['p_t_conserv'])}, ICC {u['icc']:.3f}→{m3['icc']:.3f}) | "
-            f"M4(+act_snr)={m4['coef']:+.4f} (p_t={_fmt_p(m4['p_t_conserv'])})"
+            f"- {c}: isolated n = {int(ir['n_cells'])} ({100 * ir['frac_of_condition_cells']:.0f}% of the condition's cells; {int(ir['n_stacks'])} stacks, "
+            f"{int(ir['min_cells_per_stack'])}–{int(ir['max_cells_per_stack'])} per stack), mean P(protrusive) = {ir['w_protrusive']:.3f} "
+            f"[{ir['w_cluster_boot_lo']:.3f}–{ir['w_cluster_boot_hi']:.3f}] | touching n = {int(tr['n_cells'])}, {tr['w_protrusive']:.3f}"
         )
+    lines.append(_ols_line(ols_iso, "p_protrusive").replace("- **p_protrusive**", f"- **p_protrusive, isolated, {unit}-mean OLS**"))
+    for m_name, tag in [("unadjusted", "MixedLM unadjusted"), ("adj_true_density_z", "MixedLM + density + height")]:
+        rows = me_iso[(me_iso["outcome"] == "p_protrusive") & (me_iso["model"] == m_name) & (me_iso["term"].str.startswith("cond_"))]
+        if rows.empty:
+            continue
+        lines.append(f"- {tag}: " + " | ".join(
+            f"{r['term'][5:]} {r['coef']:+.3f} (p_t {_fmt_p(r['p_t_conserv'])}, Holm {_fmt_p(r['p_t_holm'])}"
+            + (", boundary" if r["boundary_re"] else "") + ")" for _, r in rows.iterrows()))
+    ia = iso_touch[(iso_touch["contact_def"] == "any_mask") & (iso_touch["touches_cell"] == 0)]
+    if not ia.empty:
+        lines.append("- Legacy any-mask definition (isolated n = " + str(int(ia["n_cells"].sum())) + "): mean P(protrusive) "
+                     + ", ".join(f"{r['condition']} {r['w_protrusive']:.3f}" for _, r in ia.iterrows()) + ".")
 
-    lines.extend(["", "### Isolated Single Cells Only (touches_cell == 0, n = 188)", ""])
-    for cond in CONDS:
-        ir = iso_touch_df[(iso_touch_df["condition"] == cond) & (iso_touch_df["touches_cell"] == 0)].iloc[0]
-        tr = iso_touch_df[(iso_touch_df["condition"] == cond) & (iso_touch_df["touches_cell"] == 1)].iloc[0]
-        lines.append(
-            f"- **{cond}**: Isolated (n={int(ir['n_cells'])}) w_prot={ir['w_protrusive']:.3f} "
-            f"[{ir['w_cluster_boot_lo']:.3f}–{ir['w_cluster_boot_hi']:.3f}], circ={ir['mean_circularity_2d']:.3f} | "
-            f"Touching (n={int(tr['n_cells'])}) w_prot={tr['w_protrusive']:.3f} [{tr['w_cluster_boot_lo']:.3f}–{tr['w_cluster_boot_hi']:.3f}]"
-        )
+    # ---- GEE
+    gee = log_df[log_df["framework"] == "GEE_Exchangeable"]
+    if not gee.empty:
+        cov, ncl = gee["cov_type"].iloc[0], int(gee["n_clusters"].iloc[0])
+        lines += ["", f"## 8. Logistic GEE on the two-component dichotomy (exchangeable, {ncl} {unit} clusters, cov_type = `{cov}`)", ""]
+        for m_name, tag in [("adj_true_density_z", "M2: + density + height"), ("adj_density_touch_z", "M3: + nucleated-mask contact (sensitivity)")]:
+            rows = gee[gee["model"] == m_name]
+            lines.append(f"- **{tag}**: " + " | ".join(
+                f"`{r['term']}` OR {r['or_val']:.2f} [{r['or_ci_lo']:.2f}–{r['or_ci_hi']:.2f}], p = {_fmt_p(r['p'])}"
+                + (f" (Holm {_fmt_p(r['p_holm'])})" if r["term"].startswith("cond_") else "")
+                for _, r in rows.iterrows() if r["term"] != "Intercept"))
 
-    lines.extend(["", "### Logistic GEE (is_protrusive ~ condition + true_local_dens_z + n_touch_z + z_um_z)", ""])
-    for _, r in log_df[(log_df["framework"] == "GEE_Exchangeable") & (log_df["model"] == "adj_density_touch_z")].iterrows():
-        lines.append(f"- `{r['term']}`: OR = {r['or_val']:.2f} [{r['or_ci_lo']:.2f}–{r['or_ci_hi']:.2f}], p = {_fmt_p(r['p'])}")
-
-    lines.extend(["", "## 4. Wasserstein Distances (W1) & Quantile Shifts vs. Elastic (E)", ""])
-    for m in ["solidity_3d", "circularity_2d", "aspect_ratio_xy", "z_to_xy_ratio", "p_protrusive"]:
+    # ---- W1
+    lines += ["", f"## 9. Wasserstein-1 vs E with {unit}-label permutation tests", "",
+              f"Whole {unit}s are permuted between the two conditions (exact enumeration when ≤ {MAX_EXACT_PERMS} splits); the smallest "
+              f"attainable p is shown. Holm families: all {len(w1_df)} W1 tests (`p_holm_all`) and the vs-E tests within a metric. "
+              "Bootstrap CIs in the CSV are descriptive.", ""]
+    for m in [m for m in ["z_to_xy_ratio", "z_to_xy_rel_nucleus", "circularity_2d", "solidity_3d", "aspect_ratio_xy", "p_protrusive"]
+              if m in set(w1_df["metric"])]:
         sub_w = w1_df[(w1_df["metric"] == m) & (w1_df["vs_E"])]
-        w_str = " | ".join([f"{r['cond_b']}: W1={r['w1']:.4f} (W1/SD={r['w1_std']:.2f}, p={_fmt_p(r['p_perm'])})" for _, r in sub_w.iterrows()])
-        lines.append(f"- **{m}**: {w_str}")
+        lines.append(f"- **{m}**: " + " | ".join(
+            f"{r['cond_b']}: W1 = {r['w1']:.4f} ({r['w1_std']:.2f} SD_E), p = {_fmt_p(r['p_perm'])} (min {_fmt_p(r['p_perm_min_attainable'])}), "
+            f"Holm(all) = {_fmt_p(r['p_holm_all'])}, Holm(metric) = {_fmt_p(r['p_holm_vsE_within_metric'])}" for _, r in sub_w.iterrows()))
 
-    (out_dir / "morphology_advanced_report.md").write_text("\n".join(lines) + "\n")
+    text = "\n".join(lines) + "\n"
+    bad = [w for w in FORBIDDEN_WORDS if w in text.lower()]
+    if bad:
+        raise RuntimeError(f"report contains overclaiming wording: {bad}")
+    (out_dir / "morphology_advanced_report.md").write_text(text)
+    return text
+
+
+def _load_nuclei(run_dir: Path, out_dir: Path) -> pd.DataFrame:
+    p = out_dir / "nuclei_morphology.csv"
+    if p.exists():
+        nuc = pd.read_csv(p)
+    else:
+        parts = []
+        for f in sorted((run_dir / "features").glob("*_nuclei.csv")):
+            d = pd.read_csv(f)
+            parts.append(d[d["qc"] == "PASS"])
+        nuc = pd.concat(parts, ignore_index=True)
+        nuc["condition"] = nuc["stack"].map(stack_condition)
+    nuc["condition"] = pd.Categorical(nuc["condition"].astype(str), categories=CONDS, ordered=True)
+    return nuc
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--run-dir", default="output/if3d_SAT_3D_D6/full_3d_final")
-    ap.add_argument("--out", default=None)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--run-dir", default="output/if3d_SAT_3D_D6/full_3d_final_v2")
+    ap.add_argument("--out", default=None, help="output dir; must contain cells_morphology.csv from plot_morphology_reference.py")
+    ap.add_argument("--gel-map", default=None, help="CSV with columns stack,gel giving each field's gel (default: unknown, "
+                                                    "gel = condition for the field-level analysis)")
+    ap.add_argument("--gels-per-condition", type=int, default=2,
+                    help="gels per condition in the design when --gel-map is not given (SAT 3D D6: 2, field membership "
+                         "unknown): the gel-level model is refitted under every possible field-to-gel assignment")
+    ap.add_argument("--candidate-gel-map", default=None,
+                    help="CSV stack,gel of a hypothesised (unconfirmed) assignment to highlight among the bounds")
     a = ap.parse_args()
 
     run_dir = Path(a.run_dir)
@@ -1884,63 +2775,153 @@ def main():
     rng = np.random.default_rng(RNG_SEED)
 
     cel = pd.read_csv(out_dir / "cells_morphology.csv")
-    cel, fov_df = attach_spatial_covariates(run_dir, cel)
-    cel, tail_stk, tail_cond = compute_tail_fractions(cel, rng)
-    cel, gmm_info, gmm_stk, gmm_cond = fit_pooled_gmm(cel, rng)
-    me_df, emm_df, log_df, me_iso_df, iso_touch_df = fit_mixed_effects_models(cel, rng)
-    w1_df, q_df = compute_distribution_distances(cel, rng)
+    nuc = _load_nuclei(run_dir, out_dir)
+    spacing = read_spacing_by_stack(run_dir)
+    cel = ensure_shape_ceilings(cel, spacing)
+    if "z_to_xy_rel_nucleus" not in cel.columns:
+        cel = attach_nucleus_pairs(cel, nuc)
 
-    # Stack diagnostics combining FOV info + morphological medians + GMM w_protrusive + contact fraction
+    gel_map = load_gel_map(a.gel_map, sorted(set(cel["stack"]) | set(nuc["stack"])))
+    n_gels = gels_per_condition(gel_map)
+    latent = None if a.gel_map else a.gels_per_condition
+    scope = inference_scope(n_gels, latent)
+    unit_col = "stack" if scope_is_descriptive(scope) else "gel"
+    nuc["gel"] = nuc["stack"].map(gel_map)
+
+    cel, fov_df, zcut_df = attach_spatial_covariates(run_dir, cel, gel_map)
+    dcol = str(cel["depth_source"].iloc[0])
+    cel, tail_stk, tail_cond = compute_tail_fractions(cel, rng)
+    cel, gmm_info, gmm_stk, gmm_cond = fit_pooled_gmm(cel, rng, unit_col)
+    models = fit_mixed_effects_models(cel, rng, unit_col)
+
+    # Primary unit-mean OLS: add nuclear Z/XY and the containment-weighted cell Z/XY sensitivity
+    nuc_ols, _ = fit_unit_mean_ols(nuc, "z_to_xy_ratio", unit_col)
+    nuc_ols["outcome"] = "nuc_z_to_xy_ratio"
+    w_ols, _ = fit_unit_mean_ols(cel, "z_to_xy_ratio", unit_col, weight_col="w_ml")
+    w_ols["outcome"] = "z_to_xy_ratio_ml_weighted"
+    ols_df = pd.concat([models["ols"], nuc_ols.assign(model="unit_mean_ols"), w_ols.assign(model="unit_mean_ols_weighted")],
+                       ignore_index=True)
+    w1_df, q_df = compute_distribution_distances(cel, rng, unit_col)
+
+    # Gel-level bounds when the design had >= 2 gels per condition but field membership is unknown
+    gab_per, gab_sum = pd.DataFrame(), pd.DataFrame()
+    if latent and latent >= 2 and unit_col == "stack":
+        cand = load_gel_map(a.candidate_gel_map, sorted(set(cel["stack"]))) if a.candidate_gel_map else None
+        pers, sums = [], []
+        # gel mean = mean over the gel's pooled cells (as --gel-map would give), or mean of its field means
+        for weighting, eq in (("cells_pooled", False), ("fields_equal", True)):
+            uv = pd.concat([stack_sums(cel, BOUND_OUTCOMES, equal_fields=eq),
+                            stack_sums(nuc, ["z_to_xy_ratio"], {"z_to_xy_ratio": "nuc_z_to_xy_ratio"}, equal_fields=eq)],
+                           ignore_index=True)
+            p_, s_ = gel_assignment_bounds(uv, latent, candidate=cand, rng=np.random.default_rng(RNG_SEED + 1))
+            if not s_.empty:
+                pers.append(p_.assign(weighting=weighting))
+                sums.append(s_.assign(weighting=weighting))
+        if sums:
+            gab_per, gab_sum = pd.concat(pers, ignore_index=True), pd.concat(sums, ignore_index=True)
+            gab_sum["inference_scope"] = f"gel-level bounds ({latent} gels/condition, every field-to-gel assignment)"
+
+    # Z/XY summary: cells, nuclei, cell / own-nucleus
+    zxy_rows = []
+    for c in CONDS:
+        cc, nn = cel[cel["condition"] == c], nuc[nuc["condition"] == c]
+        zxy_rows.append(dict(condition=c, n_cells=int(cc["z_to_xy_ratio"].notna().sum()), cell_zxy_median=float(cc["z_to_xy_ratio"].median()),
+                             n_nuclei=int(nn["z_to_xy_ratio"].notna().sum()), nuc_zxy_median=float(nn["z_to_xy_ratio"].median()),
+                             n_pairs=int(cc["z_to_xy_rel_nucleus"].notna().sum()), rel_median=float(cc["z_to_xy_rel_nucleus"].median())))
+    zxy_df = pd.DataFrame(zxy_rows)
+
+    # Containment-weighted vs unweighted condition means
+    trunc_rows = []
+    for c in CONDS:
+        cc = cel[cel["condition"] == c]
+        for m in ("z_to_xy_ratio", "eq_diam_um", "volume_um3", "p_protrusive"):
+            ok = cc[m].notna()
+            trunc_rows.append(dict(condition=c, metric=m, n_cells=int(ok.sum()), mean_unweighted=float(cc.loc[ok, m].mean()),
+                                   mean_w_z=float(np.average(cc.loc[ok, m], weights=cc.loc[ok, "w_ml_z"])),
+                                   mean_w_zxy=float(np.average(cc.loc[ok, m], weights=cc.loc[ok, "w_ml"]))))
+    trunc_df = pd.DataFrame(trunc_rows)
+
     med_stk = cel.groupby("stack", observed=True).agg(
-        med_z_um=("z_um", "median"),
+        med_height_um=(dcol, "median"),
         mean_local_nbr_75um=("local_nbr_75um", "mean"),
         mean_true_local_dens_mm3=("true_local_dens_mm3", "mean"),
         pct_touching_cell=("touches_cell", lambda s: 100.0 * s.mean()),
+        pct_touching_any=("touches_any_mask", lambda s: 100.0 * s.mean()),
         med_solidity_3d=("solidity_3d", "median"),
         med_circularity_2d=("circularity_2d", "median"),
         med_aspect_ratio_xy=("aspect_ratio_xy", "median"),
     ).reset_index()
     stack_diag = fov_df.merge(med_stk, on="stack", how="left").merge(
-        gmm_stk[["stack", "w_protrusive", "w_boot_lo", "w_boot_hi", "hard_protrusive_frac"]],
-        on="stack",
-        how="left",
-    )
+        gmm_stk[["stack", "w_protrusive", "w_boot_lo", "w_boot_hi", "hard_protrusive_frac"]], on="stack", how="left")
+    stack_diag = stack_diag.merge(zcut_df[["stack", "n_eligible", "n_z_end_cut", "frac_z_end_cut"]], on="stack", how="left")
+    rc = spearmanr(stack_diag["fov_depth_um"], stack_diag["mean_true_local_dens_mm3"])
+    rr = spearmanr(stack_diag["fov_depth_um"], stack_diag["mean_local_nbr_75um"])
+    dens_check = dict(rho_corrected=float(rc.statistic), p_corrected=float(rc.pvalue), rho_raw=float(rr.statistic), p_raw=float(rr.pvalue))
 
-    # Save tables
-    cel.to_csv(out_dir / "cells_morphology_enriched.csv", index=False)
-    tail_stk.to_csv(out_dir / "tail_fractions_per_stack.csv", index=False)
-    tail_cond.to_csv(out_dir / "tail_fractions_by_condition.csv", index=False)
+    for t in (tail_cond, gmm_cond, models["me"], models["emm"], models["log"], models["me_iso"], ols_df, models["ols_iso"],
+              w1_df, q_df, models["iso_touch"], zxy_df):
+        t["inference_scope"] = scope
+
+    tables = {
+        "cells_morphology_enriched.csv": cel,
+        "tail_fractions_per_stack.csv": tail_stk,
+        "tail_fractions_by_condition.csv": tail_cond,
+        "gmm_summary_per_stack.csv": gmm_stk,
+        "gmm_summary_by_condition.csv": gmm_cond,
+        "unit_mean_ols_primary.csv": ols_df,
+        "unit_mean_ols_isolated.csv": models["ols_iso"],
+        "mixed_effects_summary.csv": models["me"],
+        "mixed_effects_emmeans.csv": models["emm"],
+        "mixed_effects_logistic_protrusive.csv": models["log"],
+        "mixed_effects_isolated_cells.csv": models["me_iso"],
+        "isolated_vs_touching_summary.csv": models["iso_touch"],
+        "stack_density_diagnostics.csv": stack_diag,
+        "z_end_exclusion_by_stack.csv": zcut_df,
+        "truncation_weighted_means.csv": trunc_df,
+        "zxy_cell_vs_nucleus_summary.csv": zxy_df,
+        "wasserstein_distances.csv": w1_df,
+        "quantile_shifts.csv": q_df,
+    }
+    if not gab_sum.empty:
+        tables["gel_assignment_bounds.csv"] = gab_sum
+        tables["gel_assignment_per_assignment.csv.gz"] = gab_per
+    for name, t in tables.items():
+        t.to_csv(out_dir / name, index=False)
     (out_dir / "gmm_model_fit.json").write_text(json.dumps(gmm_info, indent=2))
-    gmm_stk.to_csv(out_dir / "gmm_summary_per_stack.csv", index=False)
-    gmm_cond.to_csv(out_dir / "gmm_summary_by_condition.csv", index=False)
-    me_df.to_csv(out_dir / "mixed_effects_summary.csv", index=False)
-    emm_df.to_csv(out_dir / "mixed_effects_emmeans.csv", index=False)
-    log_df.to_csv(out_dir / "mixed_effects_logistic_protrusive.csv", index=False)
-    me_iso_df.to_csv(out_dir / "mixed_effects_isolated_cells.csv", index=False)
-    iso_touch_df.to_csv(out_dir / "isolated_vs_touching_summary.csv", index=False)
-    stack_diag.to_csv(out_dir / "stack_density_diagnostics.csv", index=False)
-    w1_df.to_csv(out_dir / "wasserstein_distances.csv", index=False)
-    q_df.to_csv(out_dir / "quantile_shifts.csv", index=False)
 
-    # Render figures
-    render_fig4(cel, tail_cond, tail_stk, gmm_info, gmm_stk, gmm_cond, me_df, out_dir / "fig4_tail_and_gmm_readouts")
-    render_fig5(cel, stack_diag, me_df, iso_touch_df, me_iso_df, out_dir / "fig5_density_confounding_and_mixed_effects")
-    render_fig6(w1_df, q_df, out_dir / "fig6_distribution_distances_and_quantile_shifts")
-    write_report(out_dir, cel, tail_cond, gmm_info, gmm_cond, me_df, log_df, me_iso_df, iso_touch_df, w1_df, q_df, stack_diag)
+    ctx = dict(scope=scope, unit=unit_col, n_stacks=int(cel["stack"].nunique()), depth_source=dcol, ols_iso=models["ols_iso"])
+    render_fig4(cel, tail_cond, tail_stk, gmm_info, gmm_stk, gmm_cond, models["me"], out_dir / "fig4_tail_and_gmm_readouts", ctx)
+    render_fig5(cel, stack_diag, models["me"], models["iso_touch"], models["me_iso"], out_dir / "fig5_density_confounding_and_mixed_effects", ctx)
+    render_fig6(w1_df, q_df, out_dir / "fig6_distribution_distances_and_quantile_shifts", ctx)
+    write_report(out_dir, dict(df=cel, scope=scope, unit=unit_col, fov=fov_df, zcut=zcut_df, nuc=nuc, gmm_info=gmm_info, gmm_cond=gmm_cond,
+                               ols=ols_df, ols_iso=models["ols_iso"], me=models["me"], me_iso=models["me_iso"], log=models["log"],
+                               iso_touch=models["iso_touch"], w1=w1_df, tail_cond=tail_cond, n_gels=n_gels, zxy=zxy_df,
+                               trunc=trunc_df, dens_check=dens_check, gel_bounds=gab_sum, latent_gels=latent))
 
-    # Console verification summary
+    # Console summary
+    me = models["me"]
     print(f"Analyzed N={len(cel)} PASS nucleated cells across {cel['stack'].nunique()} stacks -> {out_dir}")
-    print(f"MixedLM convergence check: full={bool(me_df['converged'].all())}, isolated={bool(me_iso_df['converged'].all())}")
-    print(f"GMM BIC: K=1 {gmm_info['ic_table']['k1']['bic']:.1f} | K=2 {gmm_info['ic_table']['k2']['bic']:.1f} (dBIC={gmm_info['delta_bic_1_to_2']:.1f})")
-    print("\n=== AUDITED MIXED-EFFECTS VH vs E (Unadj -> M2 Edge-Dens -> M3 +Contact -> M4 +SNR) ===")
-    sub_me = me_df[
-        me_df["outcome"].isin(["solidity_3d", "circularity_2d", "shape_pc1", "p_protrusive", "z_to_xy_ratio"])
-        & me_df["term"].isin(["cond_VH", "true_local_dens_z", "n_touch_z"])
-        & me_df["model"].isin(["unadjusted", "adj_true_density_z", "adj_density_touch_z", "adj_density_touch_snr_z"])
-    ]
-    print(sub_me[["outcome", "model", "term", "coef", "se", "p_wald", "p_t_conserv", "icc", "converged"]].round(4).to_string(index=False))
-    print("\n=== ISOLATED SINGLE CELLS (touches_cell == 0, n=188) ===")
-    print(iso_touch_df[iso_touch_df["touches_cell"] == 0][["condition", "n_cells", "w_protrusive", "w_cluster_boot_lo", "w_cluster_boot_hi", "mean_circularity_2d", "mean_solidity_3d"]].round(3).to_string(index=False))
+    gel_desc = n_gels if a.gel_map else f"{a.gels_per_condition} (field-to-gel membership unknown)"
+    print(f"Gels per condition {gel_desc}; unit = {unit_col}; scope: {scope}; height covariate: {dcol}")
+    print(f"MixedLM: converged all={bool(me['converged'].all())}; boundary fits "
+          f"{int(me.groupby(['outcome', 'model'])['boundary_re'].first().sum())}/{me.groupby(['outcome', 'model']).ngroups}")
+    ic = gmm_info["ic_table"]
+    print("GMM BIC: " + ", ".join(f"K={k[1:]} {v['bic']:.1f}" for k, v in ic.items()) + f" -> BIC-selected K={gmm_info['bic_selected_k']}")
+    print(f"\n=== PRIMARY {unit_col.upper()}-MEAN OLS (Holm within outcome) ===")
+    print(ols_df[ols_df["outcome"].isin(["z_to_xy_ratio", "nuc_z_to_xy_ratio", "z_to_xy_rel_nucleus", "p_protrusive", "circularity_2d", "solidity_3d"])]
+          [["outcome", "condition", "coef", "ci_lo", "ci_hi", "p", "p_holm", "f_p"]].round(4).to_string(index=False))
+    if not gab_sum.empty:
+        print(f"\n=== GEL-LEVEL BOUNDS ({latent} gels/condition, {int(gab_sum['n_assignments'].iloc[0])} field-to-gel assignments, "
+              f"df {int(gab_sum['df_resid'].iloc[0])}) ===")
+        print(gab_sum[gab_sum["condition"] == "VH"][["weighting", "outcome", "coef_median", "p_min", "p_median", "p_max",
+                                                     "frac_holm_lt_05"]
+                                                    + [c for c in ("candidate_p", "candidate_p_holm") if c in gab_sum]]
+              .round(4).to_string(index=False))
+    it = models["iso_touch"]
+    n_iso = int(it.loc[(it["contact_def"] == "nucleated_neighbour") & (it["touches_cell"] == 0), "n_cells"].sum())
+    print(f"\n=== ISOLATED CELLS (no nucleated-cell contact; n = {n_iso}) ===")
+    print(it[(it["contact_def"] == "nucleated_neighbour") & (it["touches_cell"] == 0)]
+          [["condition", "n_cells", "n_stacks", "min_cells_per_stack", "w_protrusive", "w_cluster_boot_lo", "w_cluster_boot_hi"]].round(3).to_string(index=False))
 
 
 if __name__ == "__main__":

@@ -39,7 +39,7 @@ jobs:
 
       - name: Lint (ruff E,F,B; settings in pyproject [tool.ruff])
         run: |
-          ruff check --select E,F,B --ignore E501 src tests tools run_pipeline.py spheroid_pipeline_v2 spheroid_if_sweep
+          ruff check --select E,F,B --ignore E501 src tests tools scripts run_pipeline.py spheroid_pipeline_v2 spheroid_if_sweep
 
       - name: Type-check (core, reporting, CLI)
         run: |
