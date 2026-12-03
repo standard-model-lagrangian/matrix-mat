@@ -23,6 +23,9 @@ Thumbs.db
 
 # Heavy Neural Network Model Weights (>1 GB)
 models/cpsam_v2
+# Cellpose built-in weights fetched by name (e.g. the brightfield cpdino fallback) into models/
+models/cpdino*
+models/cpsam
 models/*.pth
 models/*.pt
 models/*.onnx
