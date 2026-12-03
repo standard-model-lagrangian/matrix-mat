@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=sat3d_fteval
+#SBATCH --partition=ga100
+#SBATCH --gres=gpu:a100_sxm4_80g:1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --time=00:45:00
+#SBATCH --output=logs/%x_%A_%a.out
+# Fast crop-context (exact full-stack p1-99.95 lowhigh bounds) evaluation of finetune_v1 checkpoints:
+#   0: foldA_lr1e5
+#   1: foldA_lr3e5
+#   2: foldB_lr1e5
+#   3: split82_lr1e5
+set -euo pipefail
+
+EXPS=(foldA_lr1e5 foldA_lr3e5 foldB_lr1e5 split82_lr1e5)
+IDX="${SLURM_ARRAY_TASK_ID:?submit as --array=0-3}"
+EXP="${EXPS[$IDX]}"
+
+BASE="${SAT3D_WORK_DIR:?set SAT3D_WORK_DIR to your cluster workspace}"
+JOB_TMP="/tmp/${SLURM_JOB_ID}_${IDX}_sat3d_fteval"
+mkdir -p "$JOB_TMP/mpl"
+trap 'rm -rf "$JOB_TMP"' EXIT
+cp "$BASE/data/SAT3D_D6.lif" "$JOB_TMP/"
+LIF="$JOB_TMP/SAT3D_D6.lif"
+
+module purge
+module load Python/3.13.1-GCCcore-14.2.0
+source "$BASE/envs/cellpose/bin/activate"
+cd "$BASE/code"
+
+export PYTHONPATH="$BASE/code/src"
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-8}"
+export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK:-8}"
+export CELLPOSE_LOCAL_MODELS_PATH="$BASE/models"
+export MPLCONFIGDIR="$JOB_TMP/mpl"
+export XDG_CACHE_HOME="$BASE/cache/xdg"
+export MATRIX_MAT_GIT_COMMIT="$(cat "$BASE/code/GIT_COMMIT" 2>/dev/null || echo unknown)"
+
+echo "job ${SLURM_JOB_ID} task ${IDX} exp=${EXP} on $(hostname) $(date)"
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || echo "no GPU"
+
+python -B cpsam_finetune.py "$LIF" \
+  --tuning "$BASE/tuning" \
+  --out "$BASE/out/finetune_v1/$EXP" \
+  --exp "$EXP" \
+  --diameter 11 \
+  --norm p1-99.95 \
+  --epochs 100 \
+  --eval-only \
+  --eval-context crop \
+  --eval-batch-size 32
+
+echo "done ${EXP} $(date)"

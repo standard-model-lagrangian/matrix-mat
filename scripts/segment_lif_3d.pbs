@@ -1,0 +1,34 @@
+#!/bin/bash
+#PBS -N sat3d_cpsam
+#PBS -l select=1:ncpus=8:mem=48gb:ngpus=1:gpu_type=L40S
+#PBS -l walltime=04:00:00
+#PBS -j oe
+#PBS -o logs/
+# smoke: qsub -v SMOKE=1,SAT3D_WORK_DIR=/path/to/work segment_lif_3d.pbs   full: qsub -J 0-16 -v SAT3D_WORK_DIR=/path/to/work segment_lif_3d.pbs
+# summary (CPU, after the array): qsub -v SUMMARY=1,SAT3D_WORK_DIR=/path/to/work -l select=1:ncpus=2:mem=8gb -l walltime=00:20:00 -W depend=afterok:<array id> segment_lif_3d.pbs
+# MODE=stitch (2D + IoU stitching) is kept for comparison; MODE=3d (default) is cellpose do_3D.
+# Cellpose-SAM (pinned cpsam_v2) nuclei + cell 3D segmentation of every z-stack in the LIF.
+# The script skips stacks whose features already exist, so a re-submitted array resumes.
+set -eo pipefail
+. /etc/profile.d/modules.sh 2>/dev/null || . /etc/profile
+module purge
+module load tools/prod
+module load Python/3.12.3-GCCcore-13.3.0
+R="${SAT3D_WORK_DIR:?set SAT3D_WORK_DIR to your cluster workspace}"
+cd "$R/code"
+export MATRIX_MAT_GIT_COMMIT="${MATRIX_MAT_GIT_COMMIT:-$(git -C "$R/code" rev-parse --short HEAD 2>/dev/null || echo unknown)}"
+export PYTHONPATH="$R/code/src" OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 PIP_NO_INDEX=1
+export MPLCONFIGDIR="$TMPDIR/mpl" CELLPOSE_LOCAL_MODELS_PATH="$R/code/models"
+echo "job ${PBS_JOBID} on $(hostname) $(date)"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || echo "no GPU"
+PY="${SAT3D_VENV_PY:-$R/envs/cellpose/bin/python}"
+ARGS="$R/data/SAT3D_D6.lif --model-path $R/code/models/cpsam_v2 --batch-size 32"
+MODE=${MODE:-3d}
+if [ -n "$SMOKE" ]; then
+  $PY -B segment_lif_3d.py $ARGS -o $R/out/smoke_$MODE --mode $MODE --series E-4 --overwrite
+elif [ -n "$SUMMARY" ]; then
+  $PY -B segment_lif_3d.py $ARGS -o $R/out/full_$MODE --summary-only
+else
+  # array subjob: qsub -J 0-16 segment_lif_3d.pbs   (one z-stack per GPU)
+  $PY -B segment_lif_3d.py $ARGS -o $R/out/full_$MODE --mode $MODE --index ${PBS_ARRAY_INDEX:?run as an array}
+fi
+echo "done $(date)"

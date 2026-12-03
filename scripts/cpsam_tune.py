@@ -1,0 +1,577 @@
+"""Small hand-corrected test set + scored parameter grid for the 3D cellpose-SAM nuclei on SAT 3D D6.
+
+Subcommands
+    crops     pick 2 full-depth crops per condition (one dense, one sparse; different stacks), split them
+              into tune / test, and export the binned image + the production masks for each crop.
+    annotate  open a crop in napari to correct the masks (run in a Python environment with napari installed).
+    grid      run cellpose-SAM 3D on every crop for a grid of settings (GPU; run on cluster with cpsam_tune.pbs / cpsam_tune.sbatch).
+    score     score every setting (and the production run) against the corrected masks, tune and test separately.
+
+Typical use
+    python scripts/cpsam_tune.py crops LIF --results output/if3d_SAT_3D_D6/full_3d --out output/if3d_SAT_3D_D6/tuning
+    python scripts/cpsam_tune.py annotate output/if3d_SAT_3D_D6/tuning     # next unfinished crop (needs napari)
+    qsub -J 0-9 -v SAT3D_WORK_DIR=/path/to/work scripts/cpsam_tune.pbs     # on PBS cluster
+    python scripts/cpsam_tune.py score output/if3d_SAT_3D_D6/tuning --grid output/if3d_SAT_3D_D6/tuning/grid
+
+Correction protocol (what "correct" means, so every crop is judged the same way)
+    * One label per nucleus. Separate nuclear pieces (e.g. apoptotic fragments) stay separate labels; do not merge them.
+    * Fix splits (one nucleus in 2+ labels), merges (2+ nuclei in one label), false objects and missed nuclei first.
+    * Edges: follow where the nuclear signal falls about halfway from nucleus to the surrounding cytoplasm. Fix an edge
+      only when it is clearly off (more than ~1-2 px over several planes); do not polish.
+    * Crescent nuclei around a dark core: label the bright nuclear signal only, not the dark core.
+    * Skip objects touching the crop's x/y edge: scoring ignores them. Objects at the top or bottom of the stack count.
+    * Scoring ignores objects under 250 um^3 (the pipeline's fragment cut-off), so tiny specks need no attention.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+CONDITIONS = ["E", "ER", "VL", "VM", "VH"]
+FRAG_FLAGS = "too_small|single_plane|low_signal"
+MIN_VOL_UM3 = 250.0
+BASELINE = "d13.3_ri1_cp0_s0"  # the production setting
+
+
+def _cond(stack: str) -> str:
+    return stack.rsplit("-", 1)[0]
+
+
+def _relabel(m: np.ndarray) -> np.ndarray:
+    u, inv = np.unique(m, return_inverse=True)
+    out = inv.reshape(m.shape).astype(np.uint16)
+    return out if u[0] == 0 else out + 1
+
+
+def _binned_stacks(lif):
+    from lif_reader import list_images
+
+    return {s["name"]: s for s in list_images(lif) if not s["snapshot"] and s["nz"] > 1}
+
+
+# ---------------------------------------------------------------- crops
+def cmd_crops(a):
+    import pandas as pd
+    import tifffile
+    from scipy.spatial.distance import cdist
+
+    from lif_reader import load_stack
+    from segment_lif_3d import zbin
+
+    res, out = Path(a.results), Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    if (out / "crops.json").exists() and not a.overwrite:
+        sys.exit(f"{out / 'crops.json'} exists (corrections may depend on it); pass --overwrite to redo")
+    rng = np.random.default_rng(a.seed)
+    S = _binned_stacks(a.lif)
+    W, m = a.size, 6
+    rows = []
+    for name, s in S.items():
+        f = pd.read_csv(res / "features" / f"{name}_nuclei.csv")
+        w = f[~f.qc_flags.fillna("").str.contains(FRAG_FLAGS)]
+        yx = np.c_[w.y_um / s["dy_um"], w.x_um / s["dx_um"]]
+        p_um = w[["z_um", "y_um", "x_um"]].to_numpy()
+        for y0 in range(0, s["ny"] - W + 1, 16):
+            for x0 in range(0, s["nx"] - W + 1, 16):
+                inside = (yx[:, 0] >= y0 + m) & (yx[:, 0] < y0 + W - m) & (yx[:, 1] >= x0 + m) & (yx[:, 1] < x0 + W - m)
+                n = int(inside.sum())
+                if n < 3:
+                    continue
+                d = cdist(p_um[inside], p_um[inside])
+                np.fill_diagonal(d, np.inf)
+                nn = d.min(1)
+                rows.append(dict(stack=name, cond=_cond(name), y0=y0, x0=x0, n=n, nn_med=float(np.median(nn)),
+                                 crowded=float((nn < 15).mean()), r=rng.random()))
+    cand = pd.DataFrame(rows)
+    crops = []
+    for i, cond in enumerate(CONDITIONS):
+        c = cand[cand.cond == cond]
+        dense = c.sort_values(["n", "crowded", "r"], ascending=False).iloc[0]
+        other = c[c["stack"] != dense["stack"]]
+        sp = other[other.n.between(8, 14)]
+        sparse = (sp.sort_values(["nn_med", "r"], ascending=False).iloc[0] if len(sp)
+                  else other.assign(g=(other.n - 10).abs()).sort_values(["g", "r"]).iloc[0])
+        # alternate which kind is held out, so tune and test both contain dense and sparse crops
+        for kind, row, split in [("dense", dense, "tune" if i % 2 == 0 else "test"),
+                                 ("sparse", sparse, "test" if i % 2 == 0 else "tune")]:
+            crops.append(dict(id=f"{cond}_{kind}_{row['stack']}", stack=row["stack"], cond=cond, kind=kind, split=split,
+                              y0=int(row.y0), x0=int(row.x0), size=W, pad=a.pad, n_whole_est=int(row.n),
+                              crowded=round(float(row.crowded), 2)))
+    crops.sort(key=lambda c: (c["split"] != "tune", CONDITIONS.index(c["cond"]), c["kind"]))
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from skimage.segmentation import find_boundaries
+
+    fig, axs = plt.subplots(2, 5, figsize=(20, 8.6))
+    cache = {}
+    for c, ax in zip(crops, axs.ravel(), strict=True):
+        s = S[c["stack"]]
+        if c["stack"] not in cache:
+            cache = {c["stack"]: zbin(load_stack(s), s["dz_um"], 1.0)}
+        img, k, dz = cache[c["stack"]]
+        y0, x0 = c["y0"], c["x0"]
+        crop = img[:, :, y0 : y0 + W, x0 : x0 + W]
+        prod = tifffile.imread(res / "masks" / f"{c['stack']}_nuclei.tif")[:, y0 : y0 + W, x0 : x0 + W]
+        prod = _relabel(prod)
+        d = out / "crops" / c["id"]
+        d.mkdir(parents=True, exist_ok=True)
+        meta = dict(axes="ZCYX", spacing=dz, unit="um")
+        tifffile.imwrite(d / "image.tif", crop.astype(np.float32), imagej=True, metadata=meta,
+                         resolution=(1 / s["dx_um"], 1 / s["dy_um"]), compression="zlib")
+        tifffile.imwrite(d / "pred_production.tif", prod, compression="zlib")
+        c.update(dz_um=dz, dy_um=s["dy_um"], dx_um=s["dx_um"], zbin=k, nz=int(crop.shape[0]),
+                 n_production_objects=int(prod.max()))
+        mip = crop[:, 0].max(0)
+        ax.imshow(mip, cmap="gray", vmax=np.percentile(mip, 99.8))
+        ax.imshow(np.ma.masked_equal(find_boundaries(prod.max(0)), 0), cmap="autumn", alpha=0.9)
+        ax.set_title(f"{c['id']}  [{c['split']}]  ~{c['n_whole_est']} nuclei", fontsize=9)
+        ax.axis("off")
+    plt.tight_layout()
+    plt.savefig(out / "crops_overview.png", dpi=70)
+    json.dump(dict(lif=str(a.lif), results=str(res), seed=a.seed, size=W, pad=a.pad, min_vol_um3=MIN_VOL_UM3,
+                   crops=crops), open(out / "crops.json", "w"), indent=1)
+    for c in crops:
+        print(f"{c['split']:5s} {c['id']:22s} y0={c['y0']:3d} x0={c['x0']:3d} ~{c['n_whole_est']:2d} whole nuclei"
+              f" ({c['n_production_objects']} objects incl. fragments/edge)")
+    print("wrote", out)
+
+
+# ---------------------------------------------------------------- annotate (napari)
+def _delete(data, v):
+    idx = np.nonzero(data == v)
+    old = data[idx].copy()
+    data[idx] = 0
+    return idx, old
+
+
+def _join(data, v, target):
+    idx = np.nonzero(data == v)
+    old = data[idx].copy()
+    data[idx] = target
+    return idx, old
+
+
+def _split(data, v, spacing, seed=0):
+    from scipy.cluster.vq import kmeans2
+
+    idx = np.nonzero(data == v)
+    old = data[idx].copy()
+    pts = np.stack(idx, 1) * np.asarray(spacing)
+    if len(pts) < 4:
+        return idx, old
+    _, lab = kmeans2(pts.astype(float), 2, seed=seed, minit="++")
+    new = data.max() + 1
+    data[tuple(i[lab == 1] for i in idx)] = new
+    return idx, old
+
+
+def cmd_annotate(a):
+    import tifffile
+
+    root = Path(a.tuning)
+    spec = json.load(open(root / "crops.json"))
+    crops = spec["crops"]
+    done = [c for c in crops if (root / "crops" / c["id"] / "gt_done").exists()]
+    print(f"{len(done)}/{len(crops)} crops finished")
+    if a.crop:
+        c = next(c for c in crops if c["id"] == a.crop)
+    else:
+        todo = [c for c in crops if c not in done]
+        if not todo:
+            sys.exit("all crops finished; run `score`")
+        c = todo[0]
+    d = root / "crops" / c["id"]
+    img = tifffile.imread(d / "image.tif")  # Z, C, Y, X
+    gt_path = d / "gt_nuclei.tif"
+    if gt_path.exists():
+        gt = tifffile.imread(gt_path).astype(np.int32)
+    elif a.init_grid and a.init_setting:
+        gt = np.load(Path(a.init_grid) / f"{c['id']}.npz")[a.init_setting].astype(np.int32)
+    else:
+        gt = tifffile.imread(d / "pred_production.tif").astype(np.int32)
+    sc = (c["dz_um"], c["dy_um"], c["dx_um"])
+
+    import napari
+
+    v = napari.Viewer(title=f"{c['id']}  [{c['split']}]", show=not a.no_show)
+    nuc = img[:, 0]
+    nuc_lo = float(np.median(nuc))
+    nuc_hi = max(float(np.percentile(nuc, 99.95)), nuc_lo + 1.0)
+    v.add_image(nuc, name="nuclear (ch0)", scale=sc, colormap="gray",
+                contrast_limits=(nuc_lo, nuc_hi))
+    act = img[:, 1]
+    v.add_image(act, name="actin (ch1)", scale=sc, colormap="magenta", blending="additive", visible=False,
+                contrast_limits=(float(np.percentile(act, 1)), float(np.percentile(act, 99.8))))
+    lab = v.add_labels(gt, name="nuclei (edit)", scale=sc, opacity=0.4)
+    lab.brush_size = 3
+    undo: list = []
+
+    def at_cursor():
+        pos = v.cursor.position
+        if v.dims.ndisplay == 3:
+            val = lab.get_value(pos, view_direction=v.camera.view_direction, dims_displayed=list(v.dims.displayed),
+                                world=True)
+        else:
+            val = lab.get_value(pos, world=True)
+        if isinstance(val, tuple):
+            val = val[-1]
+        return int(val) if val is not None else 0
+
+    def save(final=False):
+        tifffile.imwrite(gt_path, _relabel(lab.data), compression="zlib")
+        if final:
+            (d / "gt_done").write_text(time.strftime("%Y-%m-%d %H:%M"))
+        v.status = f"saved {gt_path.name}" + (" and marked finished" if final else "")
+        print(v.status)
+
+    def apply(fn, *args):
+        val = at_cursor()
+        if val == 0:
+            v.status = "no object under the cursor"
+            return
+        undo.append(fn(lab.data, val, *args))
+        lab.refresh()
+        v.status = f"{fn.__name__.strip('_')} {val}"
+
+    @v.bind_key("Shift-D", overwrite=True)
+    def _k_delete(_):
+        apply(_delete)
+
+    @v.bind_key("Shift-J", overwrite=True)
+    def _k_join(_):
+        if lab.selected_label == 0:
+            v.status = "select the label to keep first (picker tool or type its id)"
+            return
+        apply(_join, lab.selected_label)
+
+    @v.bind_key("Shift-X", overwrite=True)
+    def _k_split(_):
+        apply(_split, sc)
+
+    @v.bind_key("Shift-N", overwrite=True)
+    def _k_new(_):
+        lab.selected_label = int(lab.data.max()) + 1
+        lab.mode = "paint"
+
+    @v.bind_key("Shift-U", overwrite=True)
+    def _k_undo(_):
+        if undo:
+            idx, old = undo.pop()
+            lab.data[idx] = old
+            lab.refresh()
+            v.status = "undid last Shift-key edit"
+
+    @v.bind_key("Shift-S", overwrite=True)
+    def _k_save(_):
+        save()
+
+    @v.bind_key("Shift-F", overwrite=True)
+    def _k_finish(_):
+        save(final=True)
+
+    overlays = getattr(getattr(v, "canvas", None), "overlays", None)  # napari >= 0.9 moved the text overlay
+    txt = overlays.text if overlays is not None and hasattr(overlays, "text") else v.text_overlay
+    txt.visible = True
+    txt.font_size = 9
+    txt.text = (
+        "Shift-D delete object under cursor | Shift-X split it in two | Shift-J merge it into the selected label\n"
+        "Shift-N new label + paint | Shift-U undo last Shift-key edit | Shift-S save | Shift-F save + mark finished\n"
+        "Paint/fill/erase are napari's own (P, F, E; Ctrl-Z). Skip objects on the crop's x/y edge. Saved on close."
+    )
+    print(__doc__.split("Correction protocol")[1])
+    if a.no_show:  # headless self-check of the edit helpers on a copy, nothing saved
+        t = lab.data.copy()
+        ids = [i for i in np.unique(t) if i]
+        n0 = len(ids)
+        _split(t, ids[0], sc)
+        _join(t, ids[1], ids[2])
+        _delete(t, ids[3])
+        print(f"self-check ok: {n0} labels -> {len(np.unique(t)) - 1} after split+join+delete (expect {n0 - 1})")
+        v.close()
+        return
+    napari.run()
+    save()
+
+
+# ---------------------------------------------------------------- grid (GPU)
+def cmd_grid(a):
+    from scipy.ndimage import gaussian_filter
+
+    from lif_reader import load_stack
+    from matrix_mat.core.repro import set_determinism
+    from matrix_mat.if_density.engine import CPSAMEngine
+    from segment_lif_3d import norm_bounds, zbin
+
+    spec = json.load(open(a.crops_json))
+    crops = spec["crops"] if a.index is None else [spec["crops"][a.index]]
+    S = _binned_stacks(a.lif)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    eng = CPSAMEngine(model_path=a.model_path, use_gpu=True)
+    model = eng.load_model()
+    diams, ris, cps, sms = a.diameters, a.ri, a.cellprob, a.smooth
+    if a.smoke:
+        diams, ris, cps, sms = [13.3], [1.0], [0.0, 1.0], [0.0]
+        crops = crops[:1]
+    for c in crops:
+        f = out / f"{c['id']}.npz"
+        if f.exists() and not a.overwrite:
+            print("[skip]", c["id"])
+            continue
+        t0 = time.time()
+        s = S[c["stack"]]
+        img, k, dz = zbin(load_stack(s), s["dz_um"], 1.0)
+        W, p, y0, x0 = c["size"], c["pad"], c["y0"], c["x0"]
+        py0, px0 = max(0, y0 - p), max(0, x0 - p)
+        sub = img[:, 0, py0 : min(s["ny"], y0 + W + p), px0 : min(s["nx"], x0 + W + p)]
+        oy, ox = y0 - py0, x0 - px0
+        # 'crop': the network sees only the padded crop, so cellpose's 1-99 percentile normalisation and its tiling
+        # differ from production (crop p99 up to 2x the stack's). 'full': the network sees the whole stack exactly as
+        # production did; masks then come from the padded crop of those flows (the pad covers interior pixels' travel).
+        vol = img[:, 0] if a.context == "full" else sub
+        ys, xs = slice(py0, py0 + sub.shape[1]), slice(px0, px0 + sub.shape[2])
+        res, info = {}, {}
+        for nm, d, ri in [(nm, d, ri) for nm in a.norm for d in diams for ri in ris]:
+            if True:  # (kept one indent level so the loop body below is unchanged)
+                # bounds come from the whole binned stack, so crop and full context see the same scaling
+                normalize, lowhigh = norm_bounds(img[:, 0], nm)
+                nsuf = "" if nm == "p1-99" else f"_n{nm}"
+                aniso = dz / s["dx_um"] * ri
+                set_determinism(42)
+                _, flows, _ = model.eval(np.array(vol, dtype=np.float32, copy=True), z_axis=0, channel_axis=None,
+                                         diameter=d, do_3D=True, anisotropy=aniso, batch_size=a.batch_size,
+                                         compute_masks=False, normalize=normalize)
+                dP, cp = flows[1], flows[2]
+                flows = None
+                assert dP.shape == (3, *vol.shape) and cp.shape == vol.shape, (dP.shape, cp.shape, vol.shape)
+                if a.context == "full":
+                    dP, cp = np.ascontiguousarray(dP[:, :, ys, xs]), np.ascontiguousarray(cp[:, ys, xs])
+                niter = int(200 / (30.0 / d))  # what eval uses with resample=True
+                for sm in sms:
+                    dPs = gaussian_filter(dP, [0, sm, sm, sm]) if sm else dP
+                    for t in cps:
+                        m = model._compute_masks(sub.shape, dPs, cp, flow_threshold=0.4, cellprob_threshold=t,
+                                                 min_size=15, max_size_fraction=0.4, niter=niter, do_3D=True)
+                        key = f"d{d:g}_ri{ri:g}_cp{t:g}_s{sm:g}{nsuf}"
+                        res[key] = _relabel(np.asarray(m)[:, oy : oy + W, ox : ox + W])
+                info[f"d{d:g}_ri{ri:g}{nsuf}"] = dict(anisotropy=aniso, niter=niter, norm=nm, lowhigh=lowhigh)
+        if a.smoke and a.context == "full":
+            # the baseline setting must reproduce the production masks inside the crop
+            import tifffile
+
+            prod = tifffile.imread(Path(a.production_masks) / f"{c['stack']}_nuclei.tif")
+            prod = _relabel(np.asarray(prod)[:, y0 : y0 + W, x0 : x0 + W])
+            base = res["d13.3_ri1_cp0_s0"]
+            r = _agg([_score(prod, base, (dz, s["dy_um"], s["dx_um"]))])
+            fg = float(((prod > 0) == (base > 0)).mean())
+            print(f"smoke: baseline vs production masks PQ {r['pq']:.4f} (tp {r['tp']} fp {r['fp']} fn {r['fn']}, "
+                  f"merges {r['merges']} splits {r['splits']}), foreground voxel agreement {fg:.5f}")
+            if r["pq"] < 0.95:
+                sys.exit("smoke FAILED: the full-context baseline does not reproduce production; do not run the grid")
+        elif a.smoke:
+            # the flow-reuse path must reproduce a plain eval exactly
+            set_determinism(42)
+            ref, _, _ = model.eval(np.array(sub, dtype=np.float32, copy=True), z_axis=0, channel_axis=None,
+                                   diameter=13.3, do_3D=True, anisotropy=dz / s["dx_um"], batch_size=a.batch_size,
+                                   min_size=15, flow_threshold=0.4, cellprob_threshold=0.0)
+            ref = _relabel(np.asarray(ref)[:, oy : oy + W, ox : ox + W])
+            same = float((ref == res["d13.3_ri1_cp0_s0"]).mean())
+            print(f"smoke: reuse path vs plain eval voxel agreement {same:.6f} "
+                  f"({ref.max()} vs {res['d13.3_ri1_cp0_s0'].max()} objects)")
+            if same < 0.999:
+                sys.exit("smoke FAILED: the flow-reuse path does not reproduce a plain eval; do not run the grid")
+        np.savez_compressed(f, **res)
+        json.dump(dict(crop=c, context=a.context, settings=info, weights_sha256=eng.weights_sha256, device=eng.device_str,
+                       seconds=round(time.time() - t0, 1)), open(out / f"{c['id']}.json", "w"), indent=1)
+        print(f"[done] {c['id']}: {len(res)} settings in {time.time() - t0:.0f}s")
+
+
+# ---------------------------------------------------------------- score
+def _score(gt, pr, spacing, min_vol=MIN_VOL_UM3):
+    """Match objects >= min_vol (um^3) at IoU >= 0.5; objects touching the crop's x/y edge are ignored."""
+    vox = float(np.prod(spacing))
+    gt, pr = gt.astype(np.int64), pr.astype(np.int64)
+    ng, npr = int(gt.max()) + 1, int(pr.max()) + 1
+    ov = np.bincount((gt * npr + pr).ravel(), minlength=ng * npr).reshape(ng, npr)
+    ag, ap = ov.sum(1), ov.sum(0)
+
+    def edge_ids(m):
+        e = np.concatenate([m[:, 0].ravel(), m[:, -1].ravel(), m[:, :, 0].ravel(), m[:, :, -1].ravel()])
+        return set(np.unique(e)) - {0}
+
+    eg, ep = edge_ids(gt), edge_ids(pr)
+    keep_g = [i for i in range(1, ng) if ag[i] * vox >= min_vol]
+    keep_p = [j for j in range(1, npr) if ap[j] * vox >= min_vol]
+    iou = ov[np.ix_(keep_g, keep_p)] / (ag[keep_g][:, None] + ap[keep_p][None, :] - ov[np.ix_(keep_g, keep_p)])
+    out = dict(tp=0, fp=0, fn=0, iou_sum=0.0, tp03=0, fp03=0, fn03=0, merges=0, splits=0, vol_ratios=[])
+    for thr, tag in [(0.5, ""), (0.3, "03")]:
+        matched_g, matched_p = {}, set()
+        if iou.size:
+            from scipy.optimize import linear_sum_assignment
+
+            r, cidx = linear_sum_assignment(-iou)
+            for i, j in zip(r, cidx, strict=True):
+                if iou[i, j] >= thr:
+                    matched_g[keep_g[i]] = (keep_p[j], iou[i, j])
+                    matched_p.add(keep_p[j])
+        for g, (p, v) in matched_g.items():
+            if g in eg:
+                continue
+            out["tp" + tag] += 1
+            if not tag:
+                out["iou_sum"] += v
+                out["vol_ratios"].append(ap[p] / ag[g])
+        out["fn" + tag] += sum(1 for g in keep_g if g not in matched_g and g not in eg)
+        for p in keep_p:
+            if p in matched_p or p in ep:
+                continue
+            best_g = int(np.argmax(ov[:, p][1:])) + 1 if ng > 1 else 0
+            if best_g in eg and ov[best_g, p] > 0.5 * ap[p]:
+                continue  # sits mostly on an ignored edge object
+            out["fp" + tag] += 1
+    inner_g = [g for g in keep_g if g not in eg]
+    # merge: one prediction holding >= 50% of two or more inner nuclei; split: a nucleus spread over 2+ predictions
+    # that each hold >= 20% of it
+    frac = ov[:, 1:] / np.maximum(ag[:, None], 1)
+    out["merges"] = int(sum((frac[inner_g, j] >= 0.5).sum() >= 2 for j in range(npr - 1)))
+    out["splits"] = int(sum((frac[g] >= 0.2).sum() >= 2 for g in inner_g))
+    out["n_gt"] = len(inner_g)
+    return out
+
+
+def _agg(rows):
+    tp, fp, fn = (sum(r[k] for r in rows) for k in ("tp", "fp", "fn"))
+    tp3, fp3, fn3 = (sum(r[k] for r in rows) for k in ("tp03", "fp03", "fn03"))
+    f1 = 2 * tp / max(2 * tp + fp + fn, 1)
+    sq = sum(r["iou_sum"] for r in rows) / max(tp, 1)
+    vr = [v for r in rows for v in r["vol_ratios"]]
+    return dict(pq=f1 * sq, f1_iou05=f1, f1_iou03=2 * tp3 / max(2 * tp3 + fp3 + fn3, 1), mean_iou_matched=sq,
+                vol_ratio_pred_gt=float(np.median(vr)) if vr else np.nan, tp=tp, fp=fp, fn=fn,
+                merges=sum(r["merges"] for r in rows), splits=sum(r["splits"] for r in rows),
+                n_gt=sum(r["n_gt"] for r in rows))
+
+
+def cmd_score(a):
+    import pandas as pd
+    import tifffile
+
+    root = Path(a.tuning)
+    spec = json.load(open(root / "crops.json"))
+    grid = Path(a.grid) if a.grid else (root / "grid_full" if (root / "grid_full").exists() else root / "grid")
+    print("grid:", grid)
+    has_grid = any((grid / f"{c['id']}.npz").exists() for c in spec["crops"])
+    per = []
+    for c in spec["crops"]:
+        d = root / "crops" / c["id"]
+        if has_grid and not (grid / f"{c['id']}.npz").exists():
+            print(f"[no grid yet] {c['id']}: left out so every setting is scored on the same crops")
+            continue
+        if a.gt_source == "production":
+            gt = tifffile.imread(d / "pred_production.tif")
+        else:
+            if not (d / "gt_nuclei.tif").exists() or not ((d / "gt_done").exists() or a.include_unfinished):
+                continue
+            gt = tifffile.imread(d / "gt_nuclei.tif")
+        sp = (c["dz_um"], c["dy_um"], c["dx_um"])
+        preds = {"production": tifffile.imread(d / "pred_production.tif")}
+        if (grid / f"{c['id']}.npz").exists():
+            z = np.load(grid / f"{c['id']}.npz")
+            preds.update({k: z[k] for k in z.files})
+        for k, pr in preds.items():
+            per.append(dict(crop=c["id"], split=c["split"], cond=c["cond"], kind=c["kind"], setting=k,
+                            **_score(gt, pr, sp)))
+    if not per:
+        sys.exit("no finished corrections yet (use --include-unfinished, or --gt-source production for a self-test)")
+    P = pd.DataFrame(per)
+    rows = []
+    for (k, split), g in P.groupby(["setting", "split"]):
+        rows.append(dict(setting=k, split=split, **_agg(g.to_dict("records"))))
+    A = pd.DataFrame(rows)
+    T = A.pivot(index="setting", columns="split", values=["pq", "f1_iou05", "mean_iou_matched", "vol_ratio_pred_gt",
+                                                          "merges", "splits", "n_gt"])
+    T.columns = [f"{m}_{s}" for m, s in T.columns]
+    sort_col = "pq_tune" if "pq_tune" in T else T.columns[0]
+    T = T.sort_values(sort_col, ascending=False)
+    out = root / ("scores_selftest" if a.gt_source == "production" else "scores")
+    out.mkdir(exist_ok=True)
+    P.drop(columns="vol_ratios").to_csv(out / "per_crop.csv", index=False)
+    A.to_csv(out / "by_setting_split.csv", index=False)
+    T.to_csv(out / "ranking.csv")
+    pd.set_option("display.width", 250)
+    pd.set_option("display.max_columns", 30)
+    print(f"crops scored: {P.crop.nunique()}  (gt: {a.gt_source})\n")
+    show = [c for c in T.columns if c.split("_")[-1] in ("tune", "test") and not c.startswith("n_gt")]
+    print(T[show].head(12).round(3).to_string())
+    for ref in ("production", BASELINE):
+        if ref in T.index:
+            print(f"\n{ref}:\n" + T.loc[[ref], show].round(3).to_string(header=False))
+    if "pq_tune" in T and "pq_test" in T:
+        best = T.index[0]
+        b, base = T.loc[best], T.loc[BASELINE] if BASELINE in T.index else T.loc["production"]
+        dlt = b["pq_test"] - base["pq_test"]
+        print(f"\nbest on tune: {best}; test PQ {b['pq_test']:.3f} vs baseline {base['pq_test']:.3f} (delta {dlt:+.3f})")
+        print("rule of thumb: keep the production setting unless the test delta is above ~0.03 and the tune delta "
+              "points the same way")
+    print("wrote", out)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("crops")
+    p.add_argument("lif")
+    p.add_argument("--results", required=True, help="full 3D run dir (features/, masks/)")
+    p.add_argument("--out", required=True)
+    p.add_argument("--size", type=int, default=160, help="crop width in px (1.137 um/px)")
+    p.add_argument("--pad", type=int, default=32, help="context margin used when the grid segments a crop")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--overwrite", action="store_true")
+    p = sub.add_parser("annotate")
+    p.add_argument("tuning")
+    p.add_argument("--crop", help="crop id (default: next unfinished)")
+    p.add_argument("--init-grid", help="optional dir of <crop>.npz to initialize gt_nuclei when missing")
+    p.add_argument("--init-setting", help="setting key inside --init-grid <crop>.npz")
+    p.add_argument("--no-show", action="store_true", help="headless self-check, saves nothing")
+    p = sub.add_parser("grid")
+    p.add_argument("lif")
+    p.add_argument("--crops-json", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--model-path")
+    p.add_argument("--index", type=int, help="one crop (array subjob)")
+    p.add_argument("--diameters", type=float, nargs="+", default=[9, 11, 13.3, 16])
+    p.add_argument("--ri", type=float, nargs="+", default=[1.0, 1.33], help="axial scale factor on dz/dx")
+    p.add_argument("--cellprob", type=float, nargs="+", default=[-1, 0, 1, 2])
+    p.add_argument("--smooth", type=float, nargs="+", default=[0, 1], help="flow3D_smooth sigma")
+    p.add_argument("--norm", nargs="+", default=["p1-99"], choices=["p1-99", "p1-99.9", "p1-99.95", "bg-255"],
+                   help="ch0 normalisation(s), see segment_lif_3d.NORMS; non-default ones add an _n<norm> key suffix")
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--context", choices=["crop", "full"], default="crop",
+                   help="network input: the padded crop, or the whole stack as in production (use full)")
+    p.add_argument("--production-masks", help="dir of <stack>_nuclei.tif; the full-context smoke must reproduce it")
+    p.add_argument("--smoke", action="store_true",
+                   help="first crop, 2 settings; checks the baseline against production (full) or a plain eval (crop)")
+    p.add_argument("--overwrite", action="store_true")
+    p = sub.add_parser("score")
+    p.add_argument("tuning")
+    p.add_argument("--grid", help="dir of <crop>.npz grid masks (default TUNING/grid)")
+    p.add_argument("--gt-source", choices=["corrected", "production"], default="corrected",
+                   help="'production' scores against the uncorrected masks: a pipeline self-test only")
+    p.add_argument("--include-unfinished", action="store_true")
+    a = ap.parse_args()
+    dict(crops=cmd_crops, annotate=cmd_annotate, grid=cmd_grid, score=cmd_score)[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,33 @@
+#!/bin/bash
+#PBS -N sat3d_tune
+#PBS -l select=1:ncpus=8:mem=64gb:ngpus=1:gpu_type=L40S
+#PBS -l walltime=04:00:00
+#PBS -j oe
+#PBS -o logs/
+# Parameter grid for the 3D cellpose-SAM nuclei on the hand-correction crops (cpsam_tune.py grid).
+# CONTEXT=full (use this): the network sees the whole stack as in production; ~1.5-2.5 h and up to ~30 GB per stack.
+# CONTEXT=crop: the network sees only the padded crop (normalisation differs from production; kept for comparison).
+# smoke: qsub -v SMOKE=1,CONTEXT=full,SAT3D_WORK_DIR=/path/to/work cpsam_tune.pbs
+# full:  qsub -J 0-9%5 -v CONTEXT=full,SAT3D_WORK_DIR=/path/to/work cpsam_tune.pbs
+# Finished crops are skipped, so a re-submitted array resumes.
+set -eo pipefail
+. /etc/profile.d/modules.sh 2>/dev/null || . /etc/profile
+module purge
+module load tools/prod
+module load Python/3.12.3-GCCcore-13.3.0
+R="${SAT3D_WORK_DIR:?set SAT3D_WORK_DIR to your cluster workspace}"
+cd "$R/code"
+export PYTHONPATH="$R/code/src" OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 PIP_NO_INDEX=1
+export MPLCONFIGDIR="$TMPDIR/mpl" CELLPOSE_LOCAL_MODELS_PATH="$R/code/models"
+echo "job ${PBS_JOBID} on $(hostname) $(date)"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || echo "no GPU"
+PY="${SAT3D_VENV_PY:-$R/envs/cellpose/bin/python}"
+CTX=${CONTEXT:-crop}
+SUF=""; [ "$CTX" = full ] && SUF=_full
+ARGS="$R/data/SAT3D_D6.lif --crops-json $R/tuning/crops.json --model-path $R/code/models/cpsam_v2 --batch-size 32"
+ARGS="$ARGS --context $CTX --production-masks $R/out/full_3d/masks"
+if [ -n "$SMOKE" ]; then
+  $PY -B cpsam_tune.py grid $ARGS --out $R/out/tuning_smoke$SUF --smoke --overwrite
+else
+  $PY -B cpsam_tune.py grid $ARGS --out $R/out/tuning_grid$SUF --index ${PBS_ARRAY_INDEX:?run as an array}
+fi
+echo "done $(date)"
