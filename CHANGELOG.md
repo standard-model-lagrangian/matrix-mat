@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Fixes from the post-0.2.1 review. Every fix has a test that failed first.
 
+### 3D Confocal Immunofluorescence (SAT 3D D6)
+
+- **3D `.lif` pipeline (`scripts/lif_reader.py`, `scripts/segment_lif_3d.py`, `scripts/qc_masks.py`):** pure-Python Leica `.lif` reader, ~`1.0 µm` z-binned 3D Cellpose-SAM (`cpsam_v2`) nuclear + whole-cell segmentation, whole-nucleus (`>= 250 µm³`) counting in `n_nuclei` with separate `n_nuc_fragments` logging, `min_vol=250 µm³` and `act_snr >= 5` PASS cell gating, `--cell-*` overrides, and `--reuse-nuclei-from`.
+- **Normalization, 10-crop GT & fine-tuning benchmark (`scripts/norm_report.py`, `scripts/cpsam_tune.py`, `scripts/cpsam_finetune.py`, `scripts/view_filter_examples.py`):** 4-stack normalization screens, full-stack-context 3D grid search locking frozen `p1-99.95 / d=11 / cp=1.5` (`test PQ 0.699`), 1,323-frame (`1,073` FG + `250` BG) 2D orthoslice fine-tuning benchmark across `ep10–ep100` (frozen weights retained for superior boundary `mIoU 0.909`), 6-config whole-cell screen selecting `d20 / p1-99.9 / cp=0 / act_nuc`, and final 17-stack production run (`779` PASS nuclei, `613` PASS nucleated cells; false multinucleation `18.7% -> 9.0%`).
+- **3D morphology & statistical suite (`scripts/plot_morphology_reference.py`, `scripts/analyze_morphology_advanced.py`):** marching-cubes 3D sphericity/solidity/axial `Z/XY` SuperPlots (Figs 1–3), tail fractions, 2-component GMM (`ΔBIC = 264.4`), edge-volume density & 3D mask-contact adjusted (`M2–M4`) `MixedLM` (`t(df=12)`)/GEE/VB-GLMM models, isolated single-cell (`n = 188`) sensitivity, and Wasserstein-1/quantile-shift analyses (Figs 4–6).
+- **Documentation & HPC templates (`docs/findings/SAT_3D_D6_WORKFLOW.md`, `docs/assets/sat3d_d6_workflow.svg`, `scripts/segment_lif_3d.pbs`, `scripts/cpsam_tune.pbs`, `scripts/nemo/`):** full chronological workflow, exact package pins, frame counts, and sanitized PBS/Slurm templates parameterized via `SAT3D_WORK_DIR`.
+
 ### Core, CLI, reporting and packaging
 
 #### Fixed — could change or silently corrupt results

@@ -10,6 +10,7 @@ Image analysis for cancer spheroids grown in engineered hydrogels. Two pipelines
 | :--- | :--- | :--- | :--- |
 | **Brightfield** (`matrix-mat bf`) | Day 0 and Day 7 transmitted-light TIFFs (EVOS) | Spheroid size and shape; Day 0 → Day 7 volume fold change of tracked spheroids | `condition_summary.csv`, figures 1–6, `report.html` |
 | **Immunofluorescence** (`matrix-mat if`) | Paired nuclear (`_ch00`) and F-actin (`_ch02`) confocal TIFFs | Nuclei per mm² of spheroid cross-section, nuclear morphology | `summary/summary_by_material.csv`, biological figures |
+| **3D Confocal IF** (`scripts/segment_lif_3d.py`) | Leica `.lif` 3D confocal z-stacks (405 nm nuclei + 561 nm F-actin) | 3D nuclear & whole-cell shape (sphericity, solidity, `Z/XY`), 2-state GMM & density-adjusted mixed-effects models | `summary_by_stack.csv`, `morphology/fig1–6`, `morphology_advanced_report.md` |
 
 Segmentation uses [Cellpose-SAM](https://www.cellpose.org/) (`cpsam_v2`, checksum-pinned), with a classical CPU backend for tests. Statistical inference is done at the level of the **gel** (biological replicate), not the individual spheroid. Every run records its inputs, configuration, code version, dependency lock and model hash.
 
@@ -123,6 +124,13 @@ matrix-mat if compare-prepost --biological                     # ablation report
 
 Each run is written to `./output/runs/<run>/`, containing `features/per_image.csv`, `qc/qc_flags.csv`, `summary/summary_by_material.csv` (gel-level tests) and `run_metadata.json`.
 
+### 3D Confocal IF: Leica `.lif` nuclei, whole cells & morphology (SAT 3D D6)
+
+The `scripts/` suite extends the checksum-pinned `cpsam_v2` model to 3D z-stacks (`do_3D=True`, z-binned to ~`1.0 µm`) with full-stack percentile normalization (`p1-99.95` for nuclei, `p1-99.9` for whole cells), 10-crop 3D ground-truth tuning/fine-tuning benchmarks, and 3D morphology + mixed-effects statistics (`N = 779` PASS nuclei, `N = 613` PASS nucleated cells across `17` stacks).
+
+- Full chronological log, exact package pins (`cellpose 4.2.1.1`, `torch 2.6.0+cu124`, `scikit-learn 1.9.0`, `statsmodels 0.15.0`), frame counts (`1,323` orthoslices), and reproduction commands: [SAT 3D D6 3D Workflow & Findings](docs/findings/SAT_3D_D6_WORKFLOW.md)
+- Pipeline diagram: [sat3d_d6_workflow.svg](docs/assets/sat3d_d6_workflow.svg)
+
 ---
 
 ## CLI reference
@@ -215,9 +223,10 @@ src/matrix_mat/
 ├── reporting/     # figures and reports (display only, no statistics)
 └── cli.py         # `matrix-mat` entry point
 configs/           # validated YAML configs
+scripts/           # 3D .lif segmentation, tuning, fine-tuning benchmark, QC & morphology scripts
 tests/             # unit / integration / regression / slow, plus synthetic fixtures
 tools/             # fetch_models.py
-docs/              # guides, validation, findings
+docs/              # guides, validation, findings, workflow diagrams
 ```
 
 `spheroid_pipeline_v2` and `spheroid_if_sweep` are deprecated aliases kept for old imports. They emit a `DeprecationWarning`.
@@ -235,6 +244,7 @@ docs/              # guides, validation, findings
 | [Reproducibility & troubleshooting](docs/REPRODUCIBILITY_AND_TROUBLESHOOTING.md) | Provenance files, common errors |
 | [Architecture](docs/ARCHITECTURE.md) | Architecture and data contracts |
 | [Results delta](docs/findings/RESULTS_DELTA.md) | How the real-data results changed in 0.2 |
+| [SAT 3D D6 3D workflow & findings](docs/findings/SAT_3D_D6_WORKFLOW.md) | End-to-end 3D `.lif` segmentation, tuning, fine-tuning benchmark, and morphology discoveries ([SVG diagram](docs/assets/sat3d_d6_workflow.svg)) |
 
 ## Citation & licence
 
