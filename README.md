@@ -4,17 +4,20 @@
 [![Python 3.10–3.13](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Image analysis for cancer spheroids grown in engineered hydrogels. Two pipelines share one CLI:
+Image analysis for cancer spheroids grown in engineered hydrogels. Two 2D pipelines share the `matrix-mat` CLI, alongside a 3D confocal `.lif` pipeline under `scripts/`:
 
 | Pipeline | Input | Measures | Key output |
 | :--- | :--- | :--- | :--- |
 | **Brightfield** (`matrix-mat bf`) | Day 0 and Day 7 transmitted-light TIFFs (EVOS) | Spheroid size and shape; Day 0 → Day 7 volume fold change of tracked spheroids | `condition_summary.csv`, figures 1–6, `report.html` |
 | **Immunofluorescence** (`matrix-mat if`) | Paired nuclear (`_ch00`) and F-actin (`_ch02`) confocal TIFFs | Nuclei per mm² of spheroid cross-section, nuclear morphology | `summary/summary_by_material.csv`, biological figures |
-| **3D Confocal IF** (`scripts/segment_lif_3d.py`) | Leica `.lif` 3D confocal z-stacks (405 nm nuclei + 561 nm F-actin) | 3D nuclear & whole-cell shape (sphericity, solidity, `Z/XY`), 2-state GMM & density-adjusted mixed-effects models | `summary_by_stack.csv`, `morphology/fig1–6`, `morphology_advanced_report.md` |
+| **3D Confocal IF** (`scripts/segment_lif_3d.py`) | Leica `.lif` 3D confocal z-stacks (405 nm nuclei + 561 nm F-actin) | 3D nuclear & whole-cell shape (sphericity, solidity, `Z/XY`), 2-state GMM & contact/density-adjusted mixed-effects models | `summary_by_stack.csv`, `morphology/fig1–6`, `morphology_advanced_report.md` |
 
-Segmentation uses [Cellpose-SAM](https://www.cellpose.org/) (`cpsam_v2`, checksum-pinned), with a classical CPU backend for tests. Statistical inference is done at the level of the **gel** (biological replicate), not the individual spheroid. Every run records its inputs, configuration, code version, dependency lock and model hash.
+Segmentation uses [Cellpose-SAM](https://www.cellpose.org/) (`cpsam_v2`, checksum-pinned), with a classical CPU backend for tests. Statistical inference is done at the level of the **gel** (biological replicate) for the 2D pipelines and at the **z-stack** level (with conservative `t(df=12)` `MixedLM` and cluster-robust GEE) for 3D confocal IF. Every run records its inputs, configuration, code version, dependency lock and model hash.
 
-> **What's new in 0.2.1:** verification fixes for the 0.2 restructure. The IF configs no longer crash, and missing model weights now fail the run instead of returning empty results. CIs are on the correct scale and IF has gel-level tests. Thresholds are no longer derived from the data being judged, and dependencies are locked with hashes. CI now enforces lint, type checks and coverage. Details: [CHANGELOG](CHANGELOG.md) · real-data impact: [RESULTS_DELTA](docs/findings/RESULTS_DELTA.md).
+> **What's new on `main` (unreleased 0.2.2 + 3D Confocal IF):**
+> - **0.2.2 review fixes:** Hungarian pairing now excludes FAIL objects and enforces the distance gate before assignment; lossless `.npz` mask caching hashes array shape + dtype + full config; ImageJ/OME-XML scale calibration and strict filename parsing reject invalid scales and ambiguous copies; IF density uses the raw actin spheroid extent with border-margin exclusion; model checksums fail closed (`tools/fetch_models.py --verify-only`); CI runs `ruff` (`E,F,B`) repo-wide and `mypy` over `core/`, `reporting/`, and `cli.py`.
+> - **3D Confocal IF (`SAT 3D D6`):** Added `scripts/` for Leica `.lif` 3D segmentation, 10-crop `napari` GT tuning, a 1,323-frame orthoslice fine-tuning benchmark (retaining frozen `cpsam_v2` weights), whole-cell screening (`779` PASS nuclei / `613` PASS nucleated cells), and 3D morphology + mixed-effects analyses.
+> - Details: [CHANGELOG](CHANGELOG.md) · 2D real-data delta: [RESULTS_DELTA](docs/findings/RESULTS_DELTA.md) · 3D workflow: [SAT_3D_D6_WORKFLOW](docs/findings/SAT_3D_D6_WORKFLOW.md).
 
 ---
 
@@ -56,14 +59,16 @@ Check the install:
 
 ```bash
 matrix-mat --help
-pytest -m "not slow and not dl and not realdata"   # ~1 min, no GPU or data needed
+pytest -m "not slow and not dl and not realdata"   # ~1–2 min (598 tests), no GPU or data needed
 ```
 
 > **Using `pip` instead of `uv`:** run `python -m venv .venv && source .venv/bin/activate`, then `pip install -r requirements-lock.txt` (pip switches to hash-checking automatically) and `pip install -e ".[dl,dev]" --no-deps`.
 >
-> **No GPU:** everything runs on CPU, just more slowly. The device is detected automatically, or set it with `--device` (`auto`, `cpu`, `mps`, `cuda`).
+> **No GPU:** everything runs on CPU, just more slowly. The device is detected automatically, or set it with `--device` (`auto`, `cpu`, `mps`, `cuda`, `cuda:N`).
 >
 > **Optional `cpdino` backend:** this needs `pip install git+https://github.com/facebookresearch/dinov3`. The default `cpsam` backend does not.
+>
+> **3D Confocal IF scripts (`scripts/`):** `scripts/analyze_morphology_advanced.py` also requires `scikit-learn` (alongside `statsmodels` in `[dev]`), interactive 3D curation (`cpsam_tune.py annotate`, `view_filter_examples.py`) requires `napari`, and GPU cluster dependency pins are recorded in [`scripts/nemo/requirements-cx3.txt`](scripts/nemo/requirements-cx3.txt).
 
 ---
 
@@ -88,7 +93,7 @@ data/
 └── if/         SKOV3 Spheroid D7 Mor_Mat-Gel1-2_ch00.tif  (+ matching _ch02.tif), …
 ```
 
-Filenames encode condition, gel (the replicate) and field of view. A name that doesn't match the pattern, a file-manager copy such as `… (1).tif`, or an ambiguous condition raises a `ValueError` rather than being guessed. Folders named differently can be symlinked into this layout or passed with `--t0-dir/--t7-dir` (brightfield) or `--data-dir` (IF). See [docs/DATA.md](docs/DATA.md) for the full conventions and calibration rules.
+Filenames encode condition, gel (the replicate) and field of view. A name that doesn't match the pattern, a file-manager copy such as `… (1).tif`, or an ambiguous condition raises a `ValueError` rather than being guessed. Folders named differently can be symlinked into this layout or passed with `--t0-dir/--t7-dir` (brightfield) or `--data-dir` (IF). For 3D confocal data, Leica `.lif` containers are passed directly to `scripts/segment_lif_3d.py` (parsed via pure-Python `scripts/lif_reader.py`; `.lifext` sidecars are not required). See [docs/DATA.md](docs/DATA.md) for the full conventions and calibration rules.
 
 ---
 
@@ -126,10 +131,22 @@ Each run is written to `./output/runs/<run>/`, containing `features/per_image.cs
 
 ### 3D Confocal IF: Leica `.lif` nuclei, whole cells & morphology (SAT 3D D6)
 
-The `scripts/` suite extends the checksum-pinned `cpsam_v2` model to 3D z-stacks (`do_3D=True`, z-binned to ~`1.0 µm`) with full-stack percentile normalization (`p1-99.95` for nuclei, `p1-99.9` for whole cells), 10-crop 3D ground-truth tuning/fine-tuning benchmarks, and 3D morphology + mixed-effects statistics (`N = 779` PASS nuclei, `N = 613` PASS nucleated cells across `17` stacks).
+![SAT 3D D6 3D Workflow](docs/assets/sat3d_d6_workflow.svg)
 
-- Full chronological log, exact package pins (`cellpose 4.2.1.1`, `torch 2.6.0+cu124`, `scikit-learn 1.9.0`, `statsmodels 0.15.0`), frame counts (`1,323` orthoslices), and reproduction commands: [SAT 3D D6 3D Workflow & Findings](docs/findings/SAT_3D_D6_WORKFLOW.md)
-- Pipeline diagram: [sat3d_d6_workflow.svg](docs/assets/sat3d_d6_workflow.svg)
+The `scripts/` suite extends the checksum-pinned `cpsam_v2` model to 3D z-stacks (`do_3D=True`, z-binned to ~`1.0 µm`) with full-stack percentile normalization (`p1-99.95` for nuclei, `p1-99.9` for whole cells), 10-crop 3D ground-truth tuning, a `1,323`-frame (`1,073` foreground + `250` background) orthoslice fine-tuning benchmark (retaining frozen `cpsam_v2` weights for superior boundary `mIoU`), and 3D morphology + mixed-effects statistics (`N = 779` PASS nuclei, `N = 613` PASS nucleated cells across `17` stacks).
+
+```bash
+python scripts/lif_reader.py path/to/SAT3D_D6.lif --channels
+python scripts/segment_lif_3d.py path/to/SAT3D_D6.lif -o output/if3d_SAT_3D_D6/full_3d_final \
+  --targets nuclei cells --norm p1-99.95 --diameter 11 --cellprob 1.5 \
+  --cell-diameter 20 --cell-norm p1-99.9 --cell-cellprob 0.0 --cell-channels act_nuc \
+  --model-path models/cpsam_v2 --batch-size 32
+python scripts/qc_masks.py output/if3d_SAT_3D_D6/full_3d_final --lif path/to/SAT3D_D6.lif
+python scripts/plot_morphology_reference.py --run-dir output/if3d_SAT_3D_D6/full_3d_final
+python scripts/analyze_morphology_advanced.py --run-dir output/if3d_SAT_3D_D6/full_3d_final
+```
+
+- Full chronological log, exact package pins (`cellpose 4.2.1.1`, `torch 2.6.0+cu124`, `scikit-learn 1.9.0`, `statsmodels 0.15.0`), frame counts, and Slurm/PBS cluster instructions: [SAT 3D D6 3D Workflow & Findings](docs/findings/SAT_3D_D6_WORKFLOW.md).
 
 ---
 
@@ -138,10 +155,10 @@ The `scripts/` suite extends the checksum-pinned `cpsam_v2` model to 3D z-stacks
 | Command | Purpose | Useful options |
 | :--- | :--- | :--- |
 | `matrix-mat bf preflight` | Validate inputs before a run | `-c CONFIG`, `--t0-dir`, `--t7-dir`, `--input-dir`, `--pixel-size` |
-| `matrix-mat bf run` | Segment, measure, pair, test, report | `--sample N`, `--condition NAME`, `--backend {cpsam,cpdino,classical}`, `--device {auto,cpu,cuda,mps}`, `--no-cache`, `--dry-run`, `--input-dir`, `-o DIR` |
+| `matrix-mat bf run` | Segment, measure, pair, test, report | `--sample N`, `--full-dataset`, `--condition NAME`, `--backend {cpsam,cpdino,classical}`, `--device {auto,cpu,cuda,cuda:N,mps}`, `--no-cache`, `--overwrite`, `--dry-run`, `--input-dir`, `-o DIR` |
 | `matrix-mat bf plots` | Figures from existing CSVs | `-o DIR` (default: `output_dir` from the config) |
 | `matrix-mat if preflight` | Validate IF channel pairs and weights | `--data-dir`, `--model-path`, `--allow-unpaired`, `-o DIR` |
-| `matrix-mat if sweep` | Run every combo in a sweep config | `-c CONFIG`, `-o/--runs-dir`, `--data-dir`, `--sample N`, `--overwrite`, `--strict-pairing`, `--dry-run` |
+| `matrix-mat if sweep` | Run every combo in a sweep config | `-c CONFIG`, `-o/--runs-dir`, `--data-dir`, `--scope {subset,full}`, `--sample N`, `--allow-unpaired`, `--overwrite`, `--strict-pairing`, `--dry-run` |
 | `matrix-mat if compare` | Cross-run comparison | `--runs DIR`, `--run-names RUN [RUN ...]`, `--scope {subset,full}`, `-o DIR` |
 | `matrix-mat if compare-prepost` | Ablation report (+ `--biological` figures) | `--runs DIR`, `--scope {subset,full}`, `--biological`, `--run-pattern GLOB` |
 | `matrix-mat if compare-biological` | Figures for one run | `--run-dir DIR` or `--runs DIR --run-pattern GLOB` |
@@ -181,17 +198,18 @@ Replace them with independent values before publication.
 
 ## Statistics and limitations
 
-- **Unit of inference: the gel.**
+- **Unit of inference: the gel (2D) or z-stack (3D).**
   - Brightfield: medians of log₂ fold change with a two-stage (gel → spheroid) bootstrap CI.
-  - Both pipelines: conditions are compared with Mat by an exact gel-label permutation test, Holm-corrected across conditions.
-  - Spheroid- and field-level numbers are descriptive only.
+  - Both 2D pipelines: conditions are compared with Mat by an exact gel-label permutation test, Holm-corrected across conditions.
+  - 3D Confocal IF (`scripts/analyze_morphology_advanced.py`): stack-level random-intercept `MixedLM` (conservative `t(df=12)` inference), cluster-robust Exchangeable GEE / VB-GLMM adjusting for edge-corrected local density and 3D mask contact (`n_touching_masks`), hierarchical cluster bootstrap CIs, and isolated single-cell (`touches_cell == 0`) sensitivity checks.
+  - Spheroid-, field-, and unclustered cell-level numbers are descriptive only.
 - **Paired growth:** Day 0 vs Day 7 volumes of tracked spheroids use a Wilcoxon signed-rank test.
 - **QC never drops data silently.** Objects are flagged PASS, REVIEW or FAIL, or SEG_FAIL when segmentation failed. Statistics use PASS pairs, and the analysed population is named in the output.
 - **Limitations**
-  - **Power.** The current data has 2–4 gels per condition, so the smallest attainable p-value is about 0.03–0.33; after Holm correction nothing can reach 0.05. Read the results as effect sizes with CIs. See [RESULTS_DELTA](docs/findings/RESULTS_DELTA.md).
-  - **Volume assumes a sphere.** Volume is estimated from 2D area, V = π/6 · d³.
-  - **IF density is planar.** IF fields are single optical sections, so density is per mm² of cross-section; true 3D density needs z-stacks.
-  - **Manual-count validation is pending.** The reference file has no recorded provenance; see [tests/data/README.md](tests/data/README.md).
+  - **Power.** The 2D datasets have 2–4 gels per condition (so the smallest attainable permutation p-value is about 0.03–0.33, and after Holm correction nothing can reach 0.05; SAT 3D D6 has 3–5 stacks per condition). Read the results as effect sizes with CIs. See [RESULTS_DELTA](docs/findings/RESULTS_DELTA.md).
+  - **Volume assumes a sphere (brightfield).** Brightfield volume is estimated from 2D area, V = π/6 · d³.
+  - **2D IF density is planar.** `matrix-mat if` measures single optical sections, so density is per mm² of cross-section; true 3D volumetric segmentation and morphometry of confocal z-stacks are handled by `scripts/segment_lif_3d.py`.
+  - **Manual-count validation is pending (2D IF).** The reference file has no recorded provenance; see [tests/data/README.md](tests/data/README.md).
 
 What has and hasn't been validated is listed in [docs/VALIDATION.md](docs/VALIDATION.md).
 
@@ -203,11 +221,11 @@ What has and hasn't been validated is listed in [docs/VALIDATION.md](docs/VALIDA
 pytest -m "not slow and not dl and not realdata"   # fast suite (what CI runs on 3.10–3.13)
 pytest -m dl                                       # needs torch, cellpose and the weights
 pytest --update-golden tests/regression            # regenerate golden outputs after an intended change
-ruff check --select E9,F63,F7,F82 src tests tools
-mypy src/matrix_mat/core --ignore-missing-imports
+ruff check --select E,F,B --ignore E501 src tests tools run_pipeline.py spheroid_pipeline_v2 spheroid_if_sweep
+mypy src/matrix_mat/core src/matrix_mat/reporting src/matrix_mat/cli.py --ignore-missing-imports --follow-imports=silent
 ```
 
-CI enforces ruff, mypy on `core/`, and test coverage of at least 60% overall and 80% on `core/`. Tests never write into the repository; a session-wide guard fails the run if one does.
+CI runs `ruff` (`E,F,B`), `mypy` on `core/`, `reporting/`, and `cli.py`, the fast test suite across Ubuntu (`3.10–3.13`) and macOS (`3.12`) with coverage gates of at least 60% overall and 80% on `core/`, locked-dependency integration/regression tests, and deep learning model-weight verification. Tests never write into the repository; a session-wide guard fails the run if one does.
 
 Golden regression files compare integer columns exactly and float columns to within 0.5%, because OpenCV's 8-bit image operations round slightly differently on x86 and ARM.
 
@@ -223,10 +241,12 @@ src/matrix_mat/
 ├── reporting/     # figures and reports (display only, no statistics)
 └── cli.py         # `matrix-mat` entry point
 configs/           # validated YAML configs
-scripts/           # 3D .lif segmentation, tuning, fine-tuning benchmark, QC & morphology scripts
+scripts/           # 3D .lif segmentation, tuning, fine-tuning benchmark, QC, morphology & cluster templates (nemo/)
 tests/             # unit / integration / regression / slow, plus synthetic fixtures
 tools/             # fetch_models.py
-docs/              # guides, validation, findings, workflow diagrams
+docs/              # guides, validation, findings, assets (SVG workflow diagram)
+models.lock.json   # checksum-pinned cpsam_v2 weight manifest
+requirements-lock.txt  # hash-verified dependency lockfile
 ```
 
 `spheroid_pipeline_v2` and `spheroid_if_sweep` are deprecated aliases kept for old imports. They emit a `DeprecationWarning`.
@@ -243,6 +263,7 @@ docs/              # guides, validation, findings, workflow diagrams
 | [Visualization guide](docs/VISUALIZATION_GUIDE.md) | What each figure shows |
 | [Reproducibility & troubleshooting](docs/REPRODUCIBILITY_AND_TROUBLESHOOTING.md) | Provenance files, common errors |
 | [Architecture](docs/ARCHITECTURE.md) | Architecture and data contracts |
+| [IF pre/post findings](docs/findings/IF_PREPOST_FINDINGS.md) | Author observations for the 2D SKOV3 IF dataset |
 | [Results delta](docs/findings/RESULTS_DELTA.md) | How the real-data results changed in 0.2 |
 | [SAT 3D D6 3D workflow & findings](docs/findings/SAT_3D_D6_WORKFLOW.md) | End-to-end 3D `.lif` segmentation, tuning, fine-tuning benchmark, and morphology discoveries ([SVG diagram](docs/assets/sat3d_d6_workflow.svg)) |
 
