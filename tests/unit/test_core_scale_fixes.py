@@ -21,7 +21,6 @@ def _ex():
 @pytest.mark.parametrize("unit,px,expected_um", [
     ("um", 0.65, 0.65),
     ("micron", 0.65, 0.65),
-    ("\\u00B5m", 0.65, 0.65),
     ("nm", 650.0, 0.65),
     ("mm", 0.00065, 0.65),
     ("cm", 0.000065, 0.65),
@@ -34,6 +33,17 @@ def test_imagej_xresolution_with_unit(tmp_path, unit, px, expected_um):
     assert info.source == "ImageJ metadata"
     assert info.is_calibrated is True
     assert info.pixel_size_um == pytest.approx(expected_um, rel=1e-5)
+
+
+def test_imagej_escaped_micro_sign(tmp_path):
+    """ImageJ writes the micro sign as the ASCII escape \\u00B5. The description is written verbatim: passing the
+    escape through tifffile's ImageJ metadata is version-dependent (2026.11 escapes the backslash itself)."""
+    p = tmp_path / "ij_esc.tif"
+    desc = b"ImageJ=1.54f\nunit=\\u00B5m\n"
+    tifffile.imwrite(p, IMG, description=desc, resolution=(1 / 0.65, 1 / 0.65), resolutionunit="NONE", metadata=None)
+    info = _ex().extract(p)
+    assert (info.source, info.is_calibrated) == ("ImageJ metadata", True)
+    assert info.pixel_size_um == pytest.approx(0.65, rel=1e-5)
 
 
 def test_imagej_utf8_micro_sign_with_resolution_unit_none(tmp_path):
@@ -202,4 +212,5 @@ def test_regression_resolution_tags_inch_calibrated(tmp_path):
     tifffile.imwrite(p, IMG, resolution=(25400 / 0.65, 25400 / 0.65), resolutionunit="INCH", metadata=None)
     info = ScaleExtractor().extract(p)
     assert info.source == "TIFF Resolution Tags" and info.is_calibrated
-    assert info.pixel_size_um == pytest.approx(0.65, rel=1e-6)
+    # XResolution is a uint32 rational and tifffile versions round it differently (2025.5.10 reads back 0.6500025)
+    assert info.pixel_size_um == pytest.approx(0.65, rel=1e-5)
