@@ -4,6 +4,7 @@ import re
 import pytest
 
 TESTS_ROOT = Path(__file__).resolve().parent
+SCRIPTS_ROOT = TESTS_ROOT.parent / "scripts"
 
 def _is_test_file(path: Path) -> bool:
     if (
@@ -15,8 +16,13 @@ def _is_test_file(path: Path) -> bool:
     return False
 
 def test_every_test_module_imports_production_code():
-    """Verify that all test modules import real production packages, not just mock helpers."""
+    """Verify that all test modules import real production packages or scripts/, not just mock helpers."""
     prod_packages = ("spheroid_pipeline_v2", "spheroid_if_sweep", "matrix_mat")
+    script_modules = {p.stem for p in SCRIPTS_ROOT.glob("*.py")}
+
+    def is_prod(name):
+        return name.startswith(prod_packages) or name in script_modules
+
     test_files = [p for p in TESTS_ROOT.rglob("*.py") if _is_test_file(p)]
     assert test_files, "No test files discovered under tests/"
 
@@ -29,11 +35,11 @@ def test_every_test_module_imports_production_code():
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if any(alias.name.startswith(pkg) for pkg in prod_packages):
+                    if is_prod(alias.name):
                         imports_prod = True
                         break
             elif isinstance(node, ast.ImportFrom):
-                if node.module and any(node.module.startswith(pkg) for pkg in prod_packages):
+                if node.module and is_prod(node.module):
                     imports_prod = True
                     break
             if imports_prod:

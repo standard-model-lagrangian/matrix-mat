@@ -121,6 +121,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e .[dev]
 
+      # Slow tests that need real microscopy data skip themselves when it is absent (always, in CI). Deselecting
+      # them with "not realdata" left nothing to collect, and pytest exits 5 when no test is collected.
       - name: Run slow test suite
         run: |
-          pytest -m "slow and not dl and not realdata" tests
+          pytest -m "slow and not dl" -rs tests
