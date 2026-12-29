@@ -9,11 +9,20 @@ Subcommands
 
 Typical use
     python scripts/cpsam_tune.py crops LIF --results output/if3d_SAT_3D_D6/full_3d --out output/if3d_SAT_3D_D6/tuning
-    python scripts/cpsam_tune.py annotate output/if3d_SAT_3D_D6/tuning     # next unfinished crop (needs napari)
+    python scripts/cpsam_tune.py annotate output/if3d_SAT_3D_D6/tuning     # next unfinished crop (needs napari;
+                                                                            # seeds from a neutral classical watershed)
     qsub -J 0-9 -v SAT3D_WORK_DIR=/path/to/work scripts/cpsam_tune.pbs     # on PBS cluster
     python scripts/cpsam_tune.py score output/if3d_SAT_3D_D6/tuning --grid output/if3d_SAT_3D_D6/tuning/grid
+    # re-annotation from the neutral seed, kept beside the original GT (gt_nuclei_neutral.tif, scores_neutral/)
+    python scripts/cpsam_tune.py annotate output/if3d_SAT_3D_D6/tuning --gt-tag neutral
+    python scripts/cpsam_tune.py score output/if3d_SAT_3D_D6/tuning --gt-tag neutral
 
 Correction protocol (what "correct" means, so every crop is judged the same way)
+    * Seed from a NEUTRAL source (`--init-source classical`, the default) or from blank. Seeding from a candidate
+      setting (production or a grid setting) anchors the ground truth to it: under "do not polish" the seed's
+      boundaries survive, and that setting then scores high PQ/mIoU/volume-ratio for reasons unrelated to accuracy.
+      The seed is recorded in crops/<id>/gt_seed.json (gt_seed_<tag>.json with --gt-tag) and `score` flags anchored
+      (setting, crop) pairs. The classical seed's edges follow a rule, not a judgement: check them on every nucleus.
     * One label per nucleus. Separate nuclear pieces (e.g. apoptotic fragments) stay separate labels; do not merge them.
     * Fix splits (one nucleus in 2+ labels), merges (2+ nuclei in one label), false objects and missed nuclei first.
     * Edges: follow where the nuclear signal falls about halfway from nucleus to the surrounding cytoplasm. Fix an edge
@@ -40,6 +49,11 @@ CONDITIONS = ["E", "ER", "VL", "VM", "VH"]
 FRAG_FLAGS = "too_small|single_plane|low_signal"
 MIN_VOL_UM3 = 250.0
 BASELINE = "d13.3_ri1_cp0_s0"  # the production setting
+# A (setting, crop) pair is "anchored" when this fraction of the crop's GT objects (>= MIN_VOL_UM3) is
+# voxel-identical (IoU >= 0.99) to the setting's prediction: hand edits never reproduce a mask exactly by chance,
+# so such objects were inherited from the seed. Anchored pairs are excluded from the *_unanchored scores.
+ANCHOR_IOU = 0.99
+ANCHOR_FRAC = 0.2
 
 
 def _cond(stack: str) -> str:
@@ -148,6 +162,68 @@ def cmd_crops(a):
     print("wrote", out)
 
 
+def _halfmax_edges(sm: np.ndarray, lab: np.ndarray, spacing, shell_um=(1.5, 4.0)) -> np.ndarray:
+    """Move each object's edge to the protocol's definition: halfway between the nucleus (p90 inside) and its
+    surround (median of unlabelled voxels 1.5-4 um outside). Only shrinks; uses no GT and no cellpose output.
+    Otsu over a crop also takes in the dim 405 nm cytoplasmic signal (SAT 3D D6: seed volume ~1.4x the old GT;
+    ~0.9x after this step), and under the do-not-polish rule an oversized seed would favour large-mask settings."""
+    from scipy import ndimage as ndi
+
+    out = np.zeros_like(lab)
+    pad = [int(np.ceil(shell_um[1] / s)) + 1 for s in spacing]
+    for i, sl in enumerate(ndi.find_objects(lab), start=1):
+        if sl is None:
+            continue
+        sl = tuple(slice(max(s.start - p, 0), min(s.stop + p, n)) for s, p, n in zip(sl, pad, lab.shape, strict=True))
+        L, S = lab[sl], sm[sl]
+        obj = L == i
+        dist = ndi.distance_transform_edt(~obj, sampling=spacing)
+        shell = (dist > shell_um[0]) & (dist <= shell_um[1]) & (L == 0)
+        if not shell.any():
+            shell = (dist > 0) & (dist <= shell_um[1])
+        thr = 0.5 * (float(np.percentile(S[obj], 90)) + float(np.median(S[shell])))
+        out[sl][obj & (S >= thr)] = i
+    return out
+
+
+def classical_seed(nuc: np.ndarray, spacing, min_vol_um3: float = MIN_VOL_UM3, edge: str = "halfmax") -> np.ndarray:
+    """Neutral GT initialisation independent of every cellpose setting: Gaussian smoothing -> Otsu foreground ->
+    3D distance-transform seeds -> marker watershed -> (edge='halfmax') per-object half-max edges, objects
+    < min_vol_um3 dropped. spacing (dz, dy, dx) um. edge='otsu' keeps the raw watershed regions."""
+    from scipy import ndimage as ndi
+    from skimage.feature import peak_local_max
+    from skimage.filters import threshold_otsu
+    from skimage.segmentation import watershed
+
+    dz, dy, dx = spacing
+    sm = ndi.gaussian_filter(nuc.astype(np.float32), sigma=(1.0 * dx / dz, 1.0, 1.0))
+    if float(sm.max()) <= float(sm.min()):
+        return np.zeros(nuc.shape, np.uint16)
+    fg = sm > threshold_otsu(sm)
+    fg = ndi.binary_opening(fg, iterations=1)
+    dist = ndi.distance_transform_edt(fg, sampling=spacing)
+    # nuclei ~12 um: seeds >= ~5 um apart and >= 2.5 um inside the foreground
+    pk = peak_local_max(dist, min_distance=4, threshold_abs=2.5, labels=ndi.label(fg)[0], exclude_border=False)
+    markers = np.zeros(nuc.shape, np.int32)
+    markers[tuple(pk.T)] = np.arange(1, len(pk) + 1)
+    lab = watershed(-dist, markers, mask=fg)
+    if edge == "halfmax":
+        lab = _halfmax_edges(sm, lab, spacing)
+    elif edge != "otsu":
+        raise ValueError(f"edge must be 'halfmax' or 'otsu', not {edge!r}")
+    sizes = np.bincount(lab.ravel(), minlength=int(lab.max()) + 1) * float(np.prod(spacing))
+    lab[np.isin(lab, np.nonzero(sizes < min_vol_um3)[0])] = 0
+    return _relabel(lab)
+
+
+def gt_paths(crop_dir: Path, tag: str = "") -> tuple[Path, Path, Path]:
+    """(gt_nuclei, gt_done, gt_seed) for a GT version. tag '' is the original set; e.g. tag 'neutral' gives
+    gt_nuclei_neutral.tif / gt_done_neutral / gt_seed_neutral.json beside it, so a re-annotation never overwrites
+    the earlier ground truth."""
+    sfx = f"_{tag}" if tag else ""
+    return crop_dir / f"gt_nuclei{sfx}.tif", crop_dir / f"gt_done{sfx}", crop_dir / f"gt_seed{sfx}.json"
+
+
 # ---------------------------------------------------------------- annotate (napari)
 def _delete(data, v):
     idx = np.nonzero(data == v)
@@ -183,25 +259,44 @@ def cmd_annotate(a):
     root = Path(a.tuning)
     spec = json.load(open(root / "crops.json"))
     crops = spec["crops"]
-    done = [c for c in crops if (root / "crops" / c["id"] / "gt_done").exists()]
-    print(f"{len(done)}/{len(crops)} crops finished")
+    done = [c for c in crops if gt_paths(root / "crops" / c["id"], a.gt_tag)[1].exists()]
+    print(f"{len(done)}/{len(crops)} crops finished" + (f" (GT version '{a.gt_tag}')" if a.gt_tag else ""))
     if a.crop:
         c = next(c for c in crops if c["id"] == a.crop)
     else:
-        todo = [c for c in crops if c not in done]
+        # test crops first: they decide the benchmark, so annotate them before any score is seen
+        todo = sorted((c for c in crops if c not in done), key=lambda c: c["split"] != "test")
         if not todo:
             sys.exit("all crops finished; run `score`")
         c = todo[0]
     d = root / "crops" / c["id"]
     img = tifffile.imread(d / "image.tif")  # Z, C, Y, X
-    gt_path = d / "gt_nuclei.tif"
+    gt_path, done_path, seed_path = gt_paths(d, a.gt_tag)
+    sc = (c["dz_um"], c["dy_um"], c["dx_um"])
     if gt_path.exists():
         gt = tifffile.imread(gt_path).astype(np.int32)
-    elif a.init_grid and a.init_setting:
-        gt = np.load(Path(a.init_grid) / f"{c['id']}.npz")[a.init_setting].astype(np.int32)
     else:
-        gt = tifffile.imread(d / "pred_production.tif").astype(np.int32)
-    sc = (c["dz_um"], c["dy_um"], c["dx_um"])
+        src = a.init_source
+        if src == "grid":
+            if not (a.init_grid and a.init_setting):
+                sys.exit("--init-source grid needs --init-grid and --init-setting")
+            gt = np.load(Path(a.init_grid) / f"{c['id']}.npz")[a.init_setting].astype(np.int32)
+            seed = dict(source="grid", setting=a.init_setting, grid=str(a.init_grid))
+        elif src == "production":
+            gt = tifffile.imread(d / "pred_production.tif").astype(np.int32)
+            seed = dict(source="production", setting="production")
+        elif src == "empty":
+            gt = np.zeros(img[:, 0].shape, np.int32)
+            seed = dict(source="empty", setting=None)
+        else:
+            gt = classical_seed(img[:, 0], sc).astype(np.int32)
+            seed = dict(source="classical", edge="halfmax", setting=None)
+        if seed["setting"] is not None:
+            print(f"WARNING: seeding the GT from candidate setting {seed['setting']!r} anchors the benchmark to it; "
+                  "score will flag this crop as anchored for that setting.")
+        seed["time"] = time.strftime("%Y-%m-%d %H:%M")
+        if not a.no_show:  # the headless self-check saves nothing
+            seed_path.write_text(json.dumps(seed, indent=1))
 
     import napari
 
@@ -232,7 +327,7 @@ def cmd_annotate(a):
     def save(final=False):
         tifffile.imwrite(gt_path, _relabel(lab.data), compression="zlib")
         if final:
-            (d / "gt_done").write_text(time.strftime("%Y-%m-%d %H:%M"))
+            done_path.write_text(time.strftime("%Y-%m-%d %H:%M"))
         v.status = f"saved {gt_path.name}" + (" and marked finished" if final else "")
         print(v.status)
 
@@ -442,6 +537,9 @@ def _score(gt, pr, spacing, min_vol=MIN_VOL_UM3):
                 continue  # sits mostly on an ignored edge object
             out["fp" + tag] += 1
     inner_g = [g for g in keep_g if g not in eg]
+    # anchoring fingerprint: GT objects voxel-identical to some prediction (inherited from a seed, not drawn)
+    out["n_gt_all"] = len(keep_g)
+    out["n_exact"] = int((iou.max(1) >= ANCHOR_IOU).sum()) if iou.size else 0
     # merge: one prediction holding >= 50% of two or more inner nuclei; split: a nucleus spread over 2+ predictions
     # that each hold >= 20% of it
     frac = ov[:, 1:] / np.maximum(ag[:, None], 1)
@@ -469,50 +567,89 @@ def cmd_score(a):
 
     root = Path(a.tuning)
     spec = json.load(open(root / "crops.json"))
-    grid = Path(a.grid) if a.grid else (root / "grid_full" if (root / "grid_full").exists() else root / "grid")
-    print("grid:", grid)
-    has_grid = any((grid / f"{c['id']}.npz").exists() for c in spec["crops"])
+    if a.grid:
+        grids = [Path(g) for g in a.grid]
+    else:
+        grids = [root / g for g in ("grid_full", "grid_norm") if (root / g).exists()] or [root / "grid"]
+    print("grid dirs:", ", ".join(str(g) for g in grids))
+    has_grid = any((g / f"{c['id']}.npz").exists() for g in grids for c in spec["crops"])
     per = []
     for c in spec["crops"]:
         d = root / "crops" / c["id"]
-        if has_grid and not (grid / f"{c['id']}.npz").exists():
+        if has_grid and not all((g / f"{c['id']}.npz").exists() for g in grids):
             print(f"[no grid yet] {c['id']}: left out so every setting is scored on the same crops")
             continue
         if a.gt_source == "production":
             gt = tifffile.imread(d / "pred_production.tif")
         else:
-            if not (d / "gt_nuclei.tif").exists() or not ((d / "gt_done").exists() or a.include_unfinished):
+            gt_f, done_f, _ = gt_paths(d, a.gt_tag)
+            if not gt_f.exists() or not (done_f.exists() or a.include_unfinished):
                 continue
-            gt = tifffile.imread(d / "gt_nuclei.tif")
+            gt = tifffile.imread(gt_f)
         sp = (c["dz_um"], c["dy_um"], c["dx_um"])
         preds = {"production": tifffile.imread(d / "pred_production.tif")}
-        if (grid / f"{c['id']}.npz").exists():
-            z = np.load(grid / f"{c['id']}.npz")
-            preds.update({k: z[k] for k in z.files})
+        for g in grids:
+            if (g / f"{c['id']}.npz").exists():
+                z = np.load(g / f"{c['id']}.npz")
+                for k in z.files:
+                    if k in preds and not np.array_equal(preds[k] > 0, z[k] > 0):
+                        print(f"[note] {c['id']}: {k} differs between grid dirs; using {g.name}")
+                    preds[k] = z[k]
         for k, pr in preds.items():
             per.append(dict(crop=c["id"], split=c["split"], cond=c["cond"], kind=c["kind"], setting=k,
                             **_score(gt, pr, sp)))
     if not per:
         sys.exit("no finished corrections yet (use --include-unfinished, or --gt-source production for a self-test)")
     P = pd.DataFrame(per)
+    P["exact_frac"] = P.n_exact / P.n_gt_all.clip(lower=1)
+    P["anchored"] = P.exact_frac >= ANCHOR_FRAC
+    declared = {}
+    for c in spec["crops"]:
+        f = gt_paths(root / "crops" / c["id"], a.gt_tag)[2]
+        if f.exists():
+            declared[c["id"]] = json.loads(f.read_text()).get("setting")
+    P["declared_seed"] = P.crop.map(declared)
+    P.loc[P.setting == P.declared_seed, "anchored"] = True
+    seeds = (P.sort_values("exact_frac", ascending=False).groupby("crop").head(1)
+             .set_index("crop")[["setting", "exact_frac", "declared_seed"]]
+             .rename(columns={"setting": "detected_seed"}))
+    # pq_unanchored drops each setting's OWN anchored crops, so settings are scored on different crop sets.
+    # pq_neutral uses only crops that no scored setting is anchored to: one common set, comparable across settings.
+    neutral = set(P.groupby("crop").anchored.any().loc[lambda s: ~s].index)
     rows = []
     for (k, split), g in P.groupby(["setting", "split"]):
-        rows.append(dict(setting=k, split=split, **_agg(g.to_dict("records"))))
+        un = g[~g.anchored]
+        au = _agg(un.to_dict("records")) if len(un) else {}
+        nt = g[g.crop.isin(neutral)]
+        an = _agg(nt.to_dict("records")) if len(nt) else {}
+        rows.append(dict(setting=k, split=split, **_agg(g.to_dict("records")),
+                         n_crops_anchored=int(g.anchored.sum()),
+                         pq_unanchored=au.get("pq", np.nan), n_gt_unanchored=au.get("n_gt", 0),
+                         pq_neutral=an.get("pq", np.nan), n_gt_neutral=an.get("n_gt", 0),
+                         n_crops_neutral=int(nt.crop.nunique())))
     A = pd.DataFrame(rows)
     T = A.pivot(index="setting", columns="split", values=["pq", "f1_iou05", "mean_iou_matched", "vol_ratio_pred_gt",
-                                                          "merges", "splits", "n_gt"])
+                                                          "merges", "splits", "n_gt", "n_crops_anchored",
+                                                          "pq_unanchored", "n_gt_unanchored", "pq_neutral",
+                                                          "n_gt_neutral", "n_crops_neutral"])
     T.columns = [f"{m}_{s}" for m, s in T.columns]
     sort_col = "pq_tune" if "pq_tune" in T else T.columns[0]
     T = T.sort_values(sort_col, ascending=False)
-    out = root / ("scores_selftest" if a.gt_source == "production" else "scores")
+    out = root / ("scores_selftest" if a.gt_source == "production" else "scores" + (f"_{a.gt_tag}" if a.gt_tag else ""))
     out.mkdir(exist_ok=True)
     P.drop(columns="vol_ratios").to_csv(out / "per_crop.csv", index=False)
+    seeds.to_csv(out / "gt_seed_detected.csv")
     A.to_csv(out / "by_setting_split.csv", index=False)
     T.to_csv(out / "ranking.csv")
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 30)
-    print(f"crops scored: {P.crop.nunique()}  (gt: {a.gt_source})\n")
-    show = [c for c in T.columns if c.split("_")[-1] in ("tune", "test") and not c.startswith("n_gt")]
+    print(f"crops scored: {P.crop.nunique()}  (gt: {a.gt_source})")
+    print(f"neutral crops (no setting anchored; pq_neutral): {sorted(neutral) or 'none'}\n")
+    print("GT seed per crop (setting with the most voxel-identical GT objects):")
+    print(seeds.round(2).to_string(), "\n")
+    show = [c for c in T.columns if c.split("_")[-1] in ("tune", "test") and not c.startswith(("n_gt", "n_crops"))
+            and not c.startswith("pq_neutral")]
+    show += [c for c in T.columns if c.startswith("pq_neutral")]
     print(T[show].head(12).round(3).to_string())
     for ref in ("production", BASELINE):
         if ref in T.index:
@@ -522,6 +659,13 @@ def cmd_score(a):
         b, base = T.loc[best], T.loc[BASELINE] if BASELINE in T.index else T.loc["production"]
         dlt = b["pq_test"] - base["pq_test"]
         print(f"\nbest on tune: {best}; test PQ {b['pq_test']:.3f} vs baseline {base['pq_test']:.3f} (delta {dlt:+.3f})")
+        if a.gt_source != "production":
+            nb = int(T.loc[best, ["n_crops_anchored_tune", "n_crops_anchored_test"]].fillna(0).sum())
+            if nb:
+                print(f"WARNING: the GT of {nb} scored crop(s) was seeded from {best} (or a near-identical setting). "
+                      "Its PQ/mIoU/volume ratio there measure how little the seed was edited, not accuracy. "
+                      "Compare settings on pq_neutral (one common crop set no setting is anchored to), or "
+                      "re-annotate those crops from a neutral seed.")
         print("rule of thumb: keep the production setting unless the test delta is above ~0.03 and the tune delta "
               "points the same way")
     print("wrote", out)
@@ -541,9 +685,13 @@ def main():
     p = sub.add_parser("annotate")
     p.add_argument("tuning")
     p.add_argument("--crop", help="crop id (default: next unfinished)")
-    p.add_argument("--init-grid", help="optional dir of <crop>.npz to initialize gt_nuclei when missing")
-    p.add_argument("--init-setting", help="setting key inside --init-grid <crop>.npz")
+    p.add_argument("--init-source", choices=["classical", "empty", "production", "grid"], default="classical",
+                   help="GT seed when gt_nuclei.tif is missing; 'production'/'grid' anchor the benchmark to that setting")
+    p.add_argument("--init-grid", help="dir of <crop>.npz (with --init-source grid)")
+    p.add_argument("--init-setting", help="setting key inside --init-grid <crop>.npz (with --init-source grid)")
     p.add_argument("--no-show", action="store_true", help="headless self-check, saves nothing")
+    p.add_argument("--gt-tag", default="", help="GT version: e.g. 'neutral' reads/writes gt_nuclei_neutral.tif, "
+                                                "gt_done_neutral and gt_seed_neutral.json, leaving the original GT untouched")
     p = sub.add_parser("grid")
     p.add_argument("lif")
     p.add_argument("--crops-json", required=True)
@@ -565,10 +713,12 @@ def main():
     p.add_argument("--overwrite", action="store_true")
     p = sub.add_parser("score")
     p.add_argument("tuning")
-    p.add_argument("--grid", help="dir of <crop>.npz grid masks (default TUNING/grid)")
+    p.add_argument("--grid", nargs="+", help="dir(s) of <crop>.npz grid masks (default: TUNING/grid_full and "
+                                            "TUNING/grid_norm when present, else TUNING/grid); later dirs win on key clashes")
     p.add_argument("--gt-source", choices=["corrected", "production"], default="corrected",
                    help="'production' scores against the uncorrected masks: a pipeline self-test only")
     p.add_argument("--include-unfinished", action="store_true")
+    p.add_argument("--gt-tag", default="", help="GT version to score (see annotate); results go to scores_<tag>/")
     a = ap.parse_args()
     dict(crops=cmd_crops, annotate=cmd_annotate, grid=cmd_grid, score=cmd_score)[a.cmd](a)
 

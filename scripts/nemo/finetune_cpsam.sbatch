@@ -12,6 +12,8 @@
 #   2: foldB_lr1e5 (5 test -> 5 tune, lr=1e-5)
 #   3: split82_lr1e5 (8 train -> 2 heldout: ER_dense_ER-1, VM_dense_VM-2, lr=1e-5)
 # Submit: SAT3D_WORK_DIR=/path/to/work sbatch --array=0-3 scripts/nemo/finetune_cpsam.sbatch
+# Optional: GT_TAG=neutral trains/evaluates on the neutral re-annotation (crops/<id>/gt_nuclei_neutral.tif;
+# sync it to $BASE/tuning/crops first). Unset = the original, anchored GT.
 set -euo pipefail
 
 EXPS=(foldA_lr1e5 foldA_lr3e5 foldB_lr1e5 split82_lr1e5)
@@ -51,6 +53,9 @@ python -B cpsam_finetune.py "$LIF" \
   --epochs 100 \
   --save-every 50 \
   --batch-size 8 \
-  --eval-batch-size 32
+  --eval-batch-size 32 \
+  --eval-context full \
+  ${GT_TAG:+--gt-tag "$GT_TAG"} \
+  --include-frozen
 
 echo "done ${EXP} $(date)"

@@ -308,8 +308,8 @@ def plot_nuclear_volume_distributions(
         v = vols_by_mat[i]
         if len(v) > 0:
             med = float(np.median(v))
-            ax.text(positions[i], med, f"{med:.0f}", ha="center", va="bottom", fontsize=9, fontweight="bold", color="#2c3e50")
-            ax.text(positions[i], 50, f"n={len(v)}", ha="center", va="bottom", fontsize=8.5, color="#7f8c8d")
+            ax.text(float(positions[i]), med, f"{med:.0f}", ha="center", va="bottom", fontsize=9, fontweight="bold", color="#2c3e50")
+            ax.text(float(positions[i]), 50, f"n={len(v)}", ha="center", va="bottom", fontsize=8.5, color="#7f8c8d")
 
     ax.set_xticks(positions)
     ax.set_xticklabels(present_materials, fontweight="bold", fontsize=11)

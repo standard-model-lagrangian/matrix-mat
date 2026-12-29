@@ -4,8 +4,9 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-# Folders that pipeline runs used to write into; tests must never add to or modify them.
-GUARDED_DIRS = ("masks", "output", "runs", "review", "cache")
+# Folders that pipeline runs used to write into; tests must never add to or modify them. `models` catches a test
+# that loads a real Cellpose model by name (e.g. cpdino), which downloads > 1 GB of weights into the repository.
+GUARDED_DIRS = ("masks", "output", "runs", "review", "cache", "models")
 GUARDED_FILES = ("DECISIONS.md", "decisions.jsonl")
 
 src_path = str(REPO_ROOT / "src")

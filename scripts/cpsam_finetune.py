@@ -1,4 +1,12 @@
-"""Fine-tune Cellpose-SAM (cpsam_v2) on 3D orthoslices with exact inference-norm parity and evaluate full-context 3D."""
+"""Fine-tune Cellpose-SAM (cpsam_v2) on 3D orthoslices with exact inference-norm parity and evaluate full-context 3D.
+
+Model selection is done on the TRAINING crops only (checkpoint x cellprob x smooth), and the held-out crops are
+scored once for that choice; the held-out-optimal setting is reported separately as an optimistic 'oracle'.
+`--include-frozen` scores the frozen cpsam_v2 through the identical evaluation path (same crops, context and
+settings grid), which is the only fair baseline: comparing against the grid-search test PQ mixes crop sets,
+evaluation context and selection rules. GT objects that are voxel-identical to a prediction (anchored GT, see
+cpsam_tune.py) are counted in `exact_frac_*`; a model scored on GT seeded from its own output is not comparable.
+"""
 
 from __future__ import annotations
 
@@ -93,7 +101,13 @@ def _extract_orthoslices(img_3d: np.ndarray, gt_3d: np.ndarray):
     return [x[0] for x in combined], [x[1] for x in combined], len(fg), len(bg)
 
 
-def _prepare_dataset(lif_path: str, tuning_dir: Path, crops: list[dict], norm_name: str, diameter: float):
+def gt_file(tuning_dir: Path, crop_id: str, gt_tag: str = "") -> Path:
+    """GT volume of a crop; gt_tag selects a re-annotated version (cpsam_tune.py annotate --gt-tag)."""
+    return tuning_dir / "crops" / crop_id / (f"gt_nuclei_{gt_tag}.tif" if gt_tag else "gt_nuclei.tif")
+
+
+def _prepare_dataset(lif_path: str, tuning_dir: Path, crops: list[dict], norm_name: str, diameter: float,
+                     gt_tag: str = ""):
     from scipy.ndimage import zoom
 
     stacks_meta = ct._binned_stacks(lif_path)
@@ -124,13 +138,13 @@ def _prepare_dataset(lif_path: str, tuning_dir: Path, crops: list[dict], norm_na
 
         import tifffile
 
-        gt = tifffile.imread(tuning_dir / "crops" / cid / "gt_nuclei.tif")
+        gt = tifffile.imread(gt_file(tuning_dir, cid, gt_tag))
         assert gt.shape == raw_crop.shape, f"{cid}: gt {gt.shape} != crop {raw_crop.shape}"
 
         aniso = st["dz"] / s["dx_um"]
         lz, ly, lx = norm_crop.shape
         new_shape = (int(lz * aniso * rescale), int(ly * rescale), int(lx * rescale))
-        factors = tuple(n / o for n, o in zip(new_shape, norm_crop.shape))
+        factors = tuple(n / o for n, o in zip(new_shape, norm_crop.shape, strict=True))
         norm_rescaled = zoom(norm_crop, factors, order=1, mode="nearest")
         gt_rescaled = zoom(gt, factors, order=0, mode="nearest")
         assert norm_rescaled.shape == new_shape and gt_rescaled.shape == new_shape, (
@@ -175,6 +189,27 @@ def _discover_checkpoints(models_dir: Path, exp_name: str, final_epochs: int) ->
     return [(tag, path) for _, tag, path in ckpts]
 
 
+def select_best(P, by: str = "train") -> str:
+    """Pick the setting with the highest PQ on `by` ('train' = in-sample crops, the honest choice; 'heldout' =
+    oracle selection on the evaluation crops, optimistic). Ties broken by the other role's PQ, then by name."""
+    other = "heldout" if by == "train" else "train"
+    key = P.reset_index().rename(columns={"index": "setting"})
+    if "setting" not in key.columns:
+        key = key.rename(columns={key.columns[0]: "setting"})
+    sort_cols = [f"pq_{by}"] + ([f"pq_{other}"] if f"pq_{other}" in key.columns else []) + ["setting"]
+    asc = [False] * (len(sort_cols) - 1) + [True]
+    return str(key.sort_values(sort_cols, ascending=asc).iloc[0]["setting"])
+
+
+def pick_settings(P, select_on: str = "train") -> tuple[str, str, str | None]:
+    """(fine-tuned choice, held-out oracle choice, frozen-baseline choice or None). The fine-tuned result must come
+    from a fine-tuned checkpoint: frozen_* rows (from --include-frozen) are only the reference, chosen by the same rule."""
+    frozen = P.index.str.startswith("frozen_")
+    Pt, Pf = P[~frozen], P[frozen]
+    return (select_best(Pt, by=select_on), select_best(Pt, by="heldout"),
+            select_best(Pf, by=select_on) if len(Pf) else None)
+
+
 def _evaluate_checkpoint(
     ckpt_path: Path,
     ckpt_tag: str,
@@ -184,13 +219,20 @@ def _evaluate_checkpoint(
     tuning_dir: Path,
     diameter: float,
     eval_batch_size: int,
-    eval_context: str = "crop",
+    eval_context: str = "full",
+    frozen_model_path: str | None = None,
+    gt_tag: str = "",
 ):
     import tifffile
     from cellpose import models
     from scipy.ndimage import gaussian_filter
 
-    model = models.CellposeModel(pretrained_model=str(ckpt_path), gpu=True)
+    if ckpt_path is None:  # the frozen cpsam_v2 baseline, scored through exactly the same path
+        from matrix_mat.if_density.engine import CPSAMEngine
+
+        model = CPSAMEngine(model_path=str(frozen_model_path), use_gpu=True).load_model()
+    else:
+        model = models.CellposeModel(pretrained_model=str(ckpt_path), gpu=True)
     niter = int(200 / (30.0 / diameter))
 
     flow_cache = {}
@@ -213,7 +255,7 @@ def _evaluate_checkpoint(
             assert dP.shape == (3, *st["vol_ch0"].shape) and cp.shape == st["vol_ch0"].shape
             flow_cache[name] = (dP, cp)
 
-    gt_map = {c["id"]: tifffile.imread(tuning_dir / "crops" / c["id"] / "gt_nuclei.tif") for c in crops}
+    gt_map = {c["id"]: tifffile.imread(gt_file(tuning_dir, c["id"], gt_tag)) for c in crops}
     per_crop_rows = []
     setting_masks = {}
 
@@ -290,11 +332,17 @@ def main():
     ap.add_argument("--save-every", type=int, default=50)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--eval-batch-size", type=int, default=32)
-    ap.add_argument("--eval-context", choices=["crop", "full"], default="crop")
+    ap.add_argument("--eval-context", choices=["crop", "full"], default="full",
+                    help="'full' runs the network on the whole stack as production does (use it for comparisons)")
+    ap.add_argument("--include-frozen", action="store_true",
+                    help="also score frozen cpsam_v2 through the same evaluation path (fair baseline)")
+    ap.add_argument("--select-on", choices=["train", "heldout"], default="train",
+                    help="crops used to pick checkpoint/cellprob/smooth; 'heldout' is oracle selection (optimistic)")
     ap.add_argument("--eval-only", action="store_true")
     ap.add_argument("--ckpt-dir", default=None)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--gt-tag", default="", help="GT version to train/evaluate on (e.g. 'neutral' = gt_nuclei_neutral.tif)")
     a = ap.parse_args()
 
     tuning_dir = Path(a.tuning)
@@ -306,7 +354,7 @@ def main():
     cfg = EXPERIMENTS[a.exp]
 
     t0 = time.time()
-    stack_cache, crop_slices, crop_stats = _prepare_dataset(a.lif, tuning_dir, crops, a.norm, a.diameter)
+    stack_cache, crop_slices, crop_stats = _prepare_dataset(a.lif, tuning_dir, crops, a.norm, a.diameter, a.gt_tag)
 
     train_imgs, train_lbls = [], []
     for c in train_crops:
@@ -386,6 +434,8 @@ def main():
         print(f"[train done] {final_ckpt} in {train_sec}s")
         ckpts = _discover_checkpoints(models_dir, a.exp, a.epochs)
 
+    if a.include_frozen:
+        ckpts = [("frozen", None), *ckpts]
     all_rows = []
     all_masks = {}
     for tag, ckpt_path in ckpts:
@@ -400,6 +450,8 @@ def main():
             a.diameter,
             a.eval_batch_size,
             eval_context=a.eval_context,
+            frozen_model_path=a.model_path,
+            gt_tag=a.gt_tag,
         )
         all_rows.extend(rows)
         all_masks.update(masks)
@@ -419,17 +471,19 @@ def main():
                 **ag,
             )
         )
+        agg_rows[-1]["exact_frac"] = float(grp["n_exact"].sum() / max(grp["n_gt_all"].sum(), 1))
     A = pd.DataFrame(agg_rows)
     P = A.pivot(
         index="setting",
         columns="role",
-        values=["pq", "f1_iou05", "f1_iou03", "mean_iou_matched", "vol_ratio_pred_gt", "tp", "fp", "fn", "merges", "splits", "n_gt"],
+        values=["pq", "f1_iou05", "f1_iou03", "mean_iou_matched", "vol_ratio_pred_gt", "tp", "fp", "fn", "merges",
+                "splits", "n_gt", "exact_frac"],
     )
     P.columns = [f"{m}_{r}" for m, r in P.columns]
-    P = P.sort_values("pq_heldout", ascending=False)
+    P = P.sort_values(f"pq_{a.select_on}", ascending=False)
     P.to_csv(out_dir / "eval_ranking.csv")
 
-    best_setting = str(P.index[0])
+    best_setting, oracle_setting, frozen_best = pick_settings(P, a.select_on)
     per_best = df[df["setting"] == best_setting].drop(columns=["vol_ratios"]).copy()
     per_best.to_csv(out_dir / "per_crop_best.csv", index=False)
 
@@ -455,13 +509,27 @@ def main():
         n_val_slices=len(val_imgs),
         train_seconds=train_sec,
         total_seconds=round(time.time() - t0, 1),
+        selected_on=a.select_on,
         best_setting=best_setting,
         best_metrics={k: (None if pd.isna(v) else float(v)) for k, v in best_row.items()},
+        oracle_best_heldout_setting=oracle_setting,
+        oracle_best_heldout_pq=float(P.loc[oracle_setting, "pq_heldout"]),
+        frozen_best_setting=frozen_best,
+        frozen_best_metrics=(None if frozen_best is None else
+                             {k: (None if pd.isna(v) else float(v)) for k, v in P.loc[frozen_best].to_dict().items()}),
         train_losses=train_losses,
         test_losses=test_losses,
     )
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
-    print(f"\n=== TOP SETTINGS ON HELDOUT ({a.exp}) ===")
+    print(f"\nselected on {a.select_on}: {best_setting} -> held-out PQ {P.loc[best_setting, 'pq_heldout']:.3f} "
+          f"(oracle held-out best {oracle_setting}: {P.loc[oracle_setting, 'pq_heldout']:.3f}, optimistic)")
+    if frozen_best is not None:
+        print(f"frozen cpsam_v2 selected on {a.select_on}: {frozen_best} -> held-out PQ "
+              f"{P.loc[frozen_best, 'pq_heldout']:.3f} (same crops, context and settings)")
+    if "exact_frac_heldout" in P and float(P["exact_frac_heldout"].max()) >= 0.2:
+        print("WARNING: some held-out GT objects are voxel-identical to a prediction (anchored GT); "
+              "PQ/mIoU of the anchored setting are inflated. See cpsam_tune.py score.")
+    print(f"\n=== TOP SETTINGS BY {a.select_on.upper()} PQ ({a.exp}) ===")
     cols = [c for c in ["pq_heldout", "f1_iou05_heldout", "f1_iou03_heldout", "vol_ratio_pred_gt_heldout", "merges_heldout", "splits_heldout", "pq_train", "f1_iou05_train"] if c in P.columns]
     print(P[cols].head(8).round(3).to_string())
     print("wrote", out_dir)

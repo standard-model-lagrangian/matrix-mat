@@ -6,10 +6,13 @@
 #SBATCH --mem=64G
 #SBATCH --time=01:00:00
 #SBATCH --output=logs/%x_%A_%a.out
-# 30-epoch lr=1e-5 fine-tuning sweep (saves ep10, ep20, ep30 checkpoints) + fast crop-context eval:
+# 30-epoch lr=1e-5 fine-tuning sweep (saves ep10, ep20, ep30 checkpoints) + full-context eval with the frozen
+# cpsam_v2 scored through the same path (the Dec 2026 run used --eval-context crop and no frozen baseline):
 #   0: foldA_lr1e5 (5 tune -> 5 test)
 #   1: foldB_lr1e5 (5 test -> 5 tune)
 #   2: split82_lr1e5 (8 train -> 2 heldout: ER_dense_ER-1, VM_dense_VM-2)
+# Optional: GT_TAG=neutral trains/evaluates on the neutral re-annotation (crops/<id>/gt_nuclei_neutral.tif;
+# sync it to $BASE/tuning/crops first). Unset = the original, anchored GT.
 set -euo pipefail
 
 EXPS=(foldA_lr1e5 foldB_lr1e5 split82_lr1e5)
@@ -50,6 +53,8 @@ python -B cpsam_finetune.py "$LIF" \
   --save-every 10 \
   --batch-size 8 \
   --eval-batch-size 32 \
-  --eval-context crop
+  --eval-context full \
+  ${GT_TAG:+--gt-tag "$GT_TAG"} \
+  --include-frozen
 
 echo "done ${EXP} $(date)"

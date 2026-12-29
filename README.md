@@ -10,14 +10,14 @@ Image analysis for cancer spheroids grown in engineered hydrogels. Two 2D pipeli
 | :--- | :--- | :--- | :--- |
 | **Brightfield** (`matrix-mat bf`) | Day 0 and Day 7 transmitted-light TIFFs (EVOS) | Spheroid size and shape; Day 0 → Day 7 volume fold change of tracked spheroids | `condition_summary.csv`, figures 1–6, `report.html` |
 | **Immunofluorescence** (`matrix-mat if`) | Paired nuclear (`_ch00`) and F-actin (`_ch02`) confocal TIFFs | Nuclei per mm² of spheroid cross-section, nuclear morphology | `summary/summary_by_material.csv`, biological figures |
-| **3D Confocal IF** (`scripts/segment_lif_3d.py`) | Leica `.lif` 3D confocal z-stacks (405 nm nuclei + 561 nm F-actin) | 3D nuclear & whole-cell shape (sphericity, solidity, `Z/XY`), 2-state GMM & contact/density-adjusted mixed-effects models | `summary_by_stack.csv`, `morphology/fig1–6`, `morphology_advanced_report.md` |
+| **3D Confocal IF** (`scripts/segment_lif_3d.py`) | Leica `.lif` 3D confocal z-stacks (405 nm nuclei + 561 nm F-actin) | 3D nuclear & whole-cell shape (sphericity, solidity, `Z/XY`) with descriptive mixture and stack-level summaries, plus gel-level bounds (2 gels per condition, field-to-gel membership unrecorded) | `summary_by_stack.csv`, `morphology/fig1–6`, `morphology_advanced_report.md` |
 
-Segmentation uses [Cellpose-SAM](https://www.cellpose.org/) (`cpsam_v2`, checksum-pinned), with a classical CPU backend for tests. Statistical inference is done at the level of the **gel** (biological replicate) for the 2D pipelines and at the **z-stack** level (with conservative `t(df=12)` `MixedLM` and cluster-robust GEE) for 3D confocal IF. Every run records its inputs, configuration, code version, dependency lock and model hash.
+Segmentation uses [Cellpose-SAM](https://www.cellpose.org/) (`cpsam_v2`, checksum-pinned), with a classical CPU backend for tests. Statistical inference is done at the level of the **gel** (biological replicate). In the SAT 3D D6 confocal set each condition had 2 gels, but which z-stack (field) came from which gel was not recorded. Its condition contrasts are therefore field-level, and gel-level results are reported as bounds over every possible field-to-gel assignment. Every run records its inputs, configuration, code version, dependency lock and model hash.
 
 > **What's new on `main` (unreleased 0.2.2 + 3D Confocal IF):**
 > - **0.2.2 review fixes:** Hungarian pairing now excludes FAIL objects and enforces the distance gate before assignment; lossless `.npz` mask caching hashes array shape + dtype + full config; ImageJ/OME-XML scale calibration and strict filename parsing reject invalid scales and ambiguous copies; IF density uses the raw actin spheroid extent with border-margin exclusion; model checksums fail closed (`tools/fetch_models.py --verify-only`); CI runs `ruff` (`E,F,B`) repo-wide and `mypy` over `core/`, `reporting/`, and `cli.py`.
-> - **3D Confocal IF (`SAT 3D D6`):** Added `scripts/` for Leica `.lif` 3D segmentation, 10-crop `napari` GT tuning, a 1,323-frame orthoslice fine-tuning benchmark (retaining frozen `cpsam_v2` weights), whole-cell screening (`779` PASS nuclei / `613` PASS nucleated cells), and 3D morphology + mixed-effects analyses.
-> - Details: [CHANGELOG](CHANGELOG.md) · 2D real-data delta: [RESULTS_DELTA](docs/findings/RESULTS_DELTA.md) · 3D workflow: [SAT_3D_D6_WORKFLOW](docs/findings/SAT_3D_D6_WORKFLOW.md).
+> - **3D Confocal IF (`SAT 3D D6`):** Added `scripts/` for Leica `.lif` 3D segmentation, 10-crop `napari` GT tuning, a 1,323-frame orthoslice fine-tuning benchmark (frozen `cpsam_v2` weights retained), whole-cell screening (`779` PASS nuclei / `613` PASS nucleated cells), and descriptive 3D morphology. The tuning ground truth was seeded from the selected setting on 8 of 10 crops, so its scores do not validate that choice; see the workflow doc.
+> - Details: [CHANGELOG](CHANGELOG.md) · 2D real-data delta: [RESULTS_DELTA](docs/findings/RESULTS_DELTA.md) · 3D workflow: [SAT_3D_D6_WORKFLOW](docs/findings/SAT_3D_D6_WORKFLOW.md) · 3D audit & re-annotation plan: [SAT_3D_D6_AUDIT_2026-12-03](docs/findings/SAT_3D_D6_AUDIT_2026-12-03.md).
 
 ---
 
@@ -133,7 +133,7 @@ Each run is written to `./output/runs/<run>/`, containing `features/per_image.cs
 
 ![SAT 3D D6 3D Workflow](docs/assets/sat3d_d6_workflow.svg)
 
-The `scripts/` suite extends the checksum-pinned `cpsam_v2` model to 3D z-stacks (`do_3D=True`, z-binned to ~`1.0 µm`) with full-stack percentile normalization (`p1-99.95` for nuclei, `p1-99.9` for whole cells), 10-crop 3D ground-truth tuning, a `1,323`-frame (`1,073` foreground + `250` background) orthoslice fine-tuning benchmark (retaining frozen `cpsam_v2` weights for superior boundary `mIoU`), and 3D morphology + mixed-effects statistics (`N = 779` PASS nuclei, `N = 613` PASS nucleated cells across `17` stacks).
+The `scripts/` suite extends the checksum-pinned `cpsam_v2` model to 3D z-stacks (`do_3D=True`, z-binned to ~`1.0 µm`) with full-stack percentile normalization (`p1-99.95` for nuclei, `p1-99.9` for whole cells), 10-crop 3D ground-truth tuning (with seed-anchoring detection), a `1,323`-frame (`1,073` foreground + `250` background) orthoslice fine-tuning benchmark (frozen `cpsam_v2` weights retained), and descriptive 3D morphology (`N = 779` PASS nuclei, `N = 613` PASS nucleated cells across `17` fields from 10 gels, 2 per condition). z distances are nominal (dry objective, no refractive-index correction), so `Z/XY` is not axially calibrated.
 
 ```bash
 python scripts/lif_reader.py path/to/SAT3D_D6.lif --channels
@@ -198,17 +198,19 @@ Replace them with independent values before publication.
 
 ## Statistics and limitations
 
-- **Unit of inference: the gel (2D) or z-stack (3D).**
+- **Unit of inference: the gel.**
   - Brightfield: medians of log₂ fold change with a two-stage (gel → spheroid) bootstrap CI.
   - Both 2D pipelines: conditions are compared with Mat by an exact gel-label permutation test, Holm-corrected across conditions.
-  - 3D Confocal IF (`scripts/analyze_morphology_advanced.py`): stack-level random-intercept `MixedLM` (conservative `t(df=12)` inference), cluster-robust Exchangeable GEE / VB-GLMM adjusting for edge-corrected local density and 3D mask contact (`n_touching_masks`), hierarchical cluster bootstrap CIs, and isolated single-cell (`touches_cell == 0`) sensitivity checks.
+  - 3D Confocal IF (`scripts/analyze_morphology_advanced.py`): stack-level summaries, stack-label permutation tests (Holm-adjusted), stack-mean models and small-sample-corrected GEE. SAT 3D D6 had 2 gels per condition with unrecorded field membership, so these are field-level and anti-conservative. The script also refits the gel-mean model under every possible field-to-gel assignment (`--gels-per-condition 2`: 1,215 assignments, df = 5; `gel_assignment_bounds.csv`). `--gel-map` records the gel of each stack once it is known.
   - Spheroid-, field-, and unclustered cell-level numbers are descriptive only.
 - **Paired growth:** Day 0 vs Day 7 volumes of tracked spheroids use a Wilcoxon signed-rank test.
 - **QC never drops data silently.** Objects are flagged PASS, REVIEW or FAIL, or SEG_FAIL when segmentation failed. Statistics use PASS pairs, and the analysed population is named in the output.
 - **Limitations**
-  - **Power.** The 2D datasets have 2–4 gels per condition (so the smallest attainable permutation p-value is about 0.03–0.33, and after Holm correction nothing can reach 0.05; SAT 3D D6 has 3–5 stacks per condition). Read the results as effect sizes with CIs. See [RESULTS_DELTA](docs/findings/RESULTS_DELTA.md).
+  - **Power.** The 2D datasets have 2–4 gels per condition (so the smallest attainable permutation p-value is about 0.03–0.33, and after Holm correction nothing can reach 0.05). SAT 3D D6 has 3–5 fields from 2 gels per condition with unrecorded membership: only the VM/VH vs E Z/XY rise holds under every field-to-gel assignment; the shape differences do not. Read the results as effect sizes with CIs. See [RESULTS_DELTA](docs/findings/RESULTS_DELTA.md).
   - **Volume assumes a sphere (brightfield).** Brightfield volume is estimated from 2D area, V = π/6 · d³.
   - **2D IF density is planar.** `matrix-mat if` measures single optical sections, so density is per mm² of cross-section; true 3D volumetric segmentation and morphometry of confocal z-stacks are handled by `scripts/segment_lif_3d.py`.
+  - **3D axial scale is uncalibrated.** A 20x/0.75 dry objective imaging into hydrogel with nominal z steps: z extents, volumes and `Z/XY` can differ between gels for optical reasons. Compare them across gels only with a per-gel axial reference (beads).
+  - **3D acquisition differs by condition.** In SAT 3D D6 the nuclear channel used 2.01% 405 nm on E-1..3 (1.01% elsewhere) and HyD gain 75–90 on all E fields (100 elsewhere); intensity features are not comparable across stacks.
   - **Manual-count validation is pending (2D IF).** The reference file has no recorded provenance; see [tests/data/README.md](tests/data/README.md).
 
 What has and hasn't been validated is listed in [docs/VALIDATION.md](docs/VALIDATION.md).
@@ -221,7 +223,7 @@ What has and hasn't been validated is listed in [docs/VALIDATION.md](docs/VALIDA
 pytest -m "not slow and not dl and not realdata"   # fast suite (what CI runs on 3.10–3.13)
 pytest -m dl                                       # needs torch, cellpose and the weights
 pytest --update-golden tests/regression            # regenerate golden outputs after an intended change
-ruff check --select E,F,B --ignore E501 src tests tools run_pipeline.py spheroid_pipeline_v2 spheroid_if_sweep
+ruff check --select E,F,B --ignore E501 src tests tools scripts run_pipeline.py spheroid_pipeline_v2 spheroid_if_sweep
 mypy src/matrix_mat/core src/matrix_mat/reporting src/matrix_mat/cli.py --ignore-missing-imports --follow-imports=silent
 ```
 
@@ -265,6 +267,7 @@ requirements-lock.txt  # hash-verified dependency lockfile
 | [Architecture](docs/ARCHITECTURE.md) | Architecture and data contracts |
 | [IF pre/post findings](docs/findings/IF_PREPOST_FINDINGS.md) | Author observations for the 2D SKOV3 IF dataset |
 | [Results delta](docs/findings/RESULTS_DELTA.md) | How the real-data results changed in 0.2 |
+| [SAT 3D D6 audit (2026-12-03)](docs/findings/SAT_3D_D6_AUDIT_2026-12-03.md) | Management summary of the SAT 3D D6 audit: what changed in the conclusions, why the tuning GT must be re-annotated from a neutral seed, and the plan |
 | [SAT 3D D6 3D workflow & findings](docs/findings/SAT_3D_D6_WORKFLOW.md) | End-to-end 3D `.lif` segmentation, tuning, fine-tuning benchmark, and morphology discoveries ([SVG diagram](docs/assets/sat3d_d6_workflow.svg)) |
 
 ## Citation & licence

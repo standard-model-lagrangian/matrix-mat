@@ -64,15 +64,19 @@ def test_fallback_policy_per_image_requires_opt_in():
 
     hierarchy = SegmentationHierarchy(cfg_opt_in)
     primary_stub = StubSegmenter(mask_fn=lambda img: np.zeros(img.shape[:2], dtype=np.int32), backend_name="cpsam")
+    # The default fallback tier is cpdino: stub it too, or the real 1.2 GB model is downloaded and run
+    fallback_stub = StubSegmenter(mask_fn=lambda img: np.zeros(img.shape[:2], dtype=np.int32), backend_name="cpdino")
     classical_stub = StubSegmenter(mask_fn=lambda img: np.ones(img.shape[:2], dtype=np.int32), backend_name="classical")
     hierarchy.cpsam_segmenter = primary_stub
+    hierarchy.cyto3_segmenter = fallback_stub
     hierarchy.classical_segmenter = classical_stub
 
     dummy_img = np.zeros((200, 200), dtype=np.uint8)
     mask, meta = hierarchy.segment(dummy_img, image_id="img_fallback_allowed", force_recompute=True)
 
-    # With per_image policy, primary failed so classical was called
+    # With per_image policy, primary and fallback found nothing, so the last-resort classical tier ran
     assert primary_stub.calls == 1
+    assert fallback_stub.calls == 1
     assert classical_stub.calls == 1
     assert meta["backend"] == "classical"
 

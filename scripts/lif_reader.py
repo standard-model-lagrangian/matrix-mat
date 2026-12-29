@@ -130,6 +130,15 @@ def list_images(lif_path: str | Path) -> List[dict]:
             info["dx_um"] = float(dims[1].get("Length")) / max(nx - 1, 1) * 1e6
             info["dy_um"] = float(dims[2].get("Length")) / max(ny - 1, 1) * 1e6
             info["dz_um"] = abs(float(dims[3].get("Length"))) / max(nz - 1, 1) * 1e6 if nz > 1 else None
+            # A negative z Length means the stack was acquired top-down: plane 0 is the HIGHEST focal position.
+            # The pixel data are kept in acquisition order; consumers that need a physical "height above the
+            # lowest focal plane" must use z_reversed (see segment_lif_3d.measure).
+            if 3 in dims:
+                info["z_reversed"] = float(dims[3].get("Length")) < 0
+                info["z_origin_um"] = float(dims[3].get("Origin", "0")) * 1e6
+            else:
+                info["z_reversed"] = False
+                info["z_origin_um"] = None
         hs = next((a for a in img.findall("./Attachment") if a.get("Name") == "HardwareSetting"), None)
         if hs is not None:
             m = hs.find("./ATLConfocalSettingDefinition")
@@ -139,7 +148,22 @@ def list_images(lif_path: str | Path) -> List[dict]:
                 info["objective"] = " ".join((m.get("ObjectiveName") or "").split())
                 info["zoom"] = m.get("Zoom")
                 info["pinhole_airy"] = m.get("PinholeAiry")
+                info["inverted_stand"] = m.get("IsInverseMicroscopeModel") == "1"
+                # stage position of the field (metres in the XML): fields of one well/gel share a neighbourhood
+                for ax in ("X", "Y"):
+                    v = m.get(f"StagePos{ax}")
+                    info[f"stage_{ax.lower()}_mm"] = float(v) * 1e3 if v not in (None, "") else None
+                # Detector gain is stored only on the master setting in LAS X sequential mode (the per-sequence
+                # copies carry no Gain attribute), so it is recorded as 'master' and is not per-channel reliable.
+                info["detector_gain_master"] = {
+                    d.get("Name"): float(d.get("Gain"))
+                    for d in m.findall("./DetectorList/Detector")
+                    if d.get("IsActive") == "1" and d.get("Gain") not in (None, "")
+                }
         info["acquisition"] = _channel_acquisition(img)
+        info["laser_pct_by_line"] = {
+            str(nm): pct for a in info["acquisition"] for nm, pct in zip(a["excitation_nm"], a["laser_pct"], strict=True)
+        }
         off, size = blocks[mem.get("MemoryBlockID")]
         info["offset"], info["size"] = off, size
         out.append(info)
@@ -173,6 +197,11 @@ def _main() -> None:
             f"x{im['dz_um']:.3f}um" if im["dz_um"] else "um"
         )
         print(f"{im['name']:16s} {kind:8s} Z={im['nz']:3d} C={im['nc']} {im['nx']}x{im['ny']}{vox} luts={im['luts']}")
+        if args.channels and not im["snapshot"]:
+            sx, sy = im.get("stage_x_mm"), im.get("stage_y_mm")
+            stage = f"({sx:.2f}, {sy:.2f}) mm" if sx is not None and sy is not None else "n/a"
+            print(f"    stage {stage}; z {'reversed (top-down)' if im.get('z_reversed') else 'bottom-up'}; "
+                  f"master detector gain {im.get('detector_gain_master')}")
         if args.channels:
             for a in im["acquisition"]:
                 print(f"    {a['sequence']}: ex {a['excitation_nm']} nm @ {a['laser_pct']}% -> {a['detector']} "

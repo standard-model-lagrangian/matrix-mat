@@ -1,4 +1,6 @@
-import os, cv2, tifffile, torch
+import cv2
+import tifffile
+import torch
 import numpy as np
 from pathlib import Path
 from cellpose import models
